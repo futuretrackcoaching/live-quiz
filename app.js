@@ -68,7 +68,6 @@ function renderStudentPortal() {
   const app = document.getElementById("app");
   const liveQuizzes = allQuizzes.filter(q => q.is_active);
 
-  // Direct entry when student scans a quiz QR code
   if (quizParam) {
     const targetQuiz = liveQuizzes.find(q => q.id === quizParam);
     if (!targetQuiz) {
@@ -88,7 +87,6 @@ function renderStudentPortal() {
     return;
   }
 
-  // Fallback list showing ONLY live quizzes
   app.innerHTML = `
     <div class="container">
       <div class="brand-header">
@@ -155,8 +153,7 @@ function beginStudentTest(quizId) {
       <div id="questions-container">
         ${quiz.questions.map((item, qIdx) => `
           <div class="card question-block">
-            <div class="question-title">Q${qIdx + 1}. ${escapeHtml(item.q)}</div>
-            ${item.options.map((opt, optIdx) => `
+            <div class="question-title">Q${qIdx + 1}. ${escapeHtml(item.q)}</div>${item.options.map((opt, optIdx) => `
               <button class="option-btn" id="opt-${qIdx}-${optIdx}" onclick="selectOption(${qIdx}, ${optIdx}, ${item.options.length})">
                 <strong>${String.fromCharCode(65 + optIdx)}.</strong> ${escapeHtml(opt)}
               </button>
@@ -279,14 +276,13 @@ async function verifyAndRenderSmartBoard() {
   generateTvQrCode(activeQuizId);
   await loadSubmissions(activeQuizId);
 
-  // Realtime WebSocket listener for instant Smart Board updates
   db.channel("smartboard-live")
     .on("postgres_changes", { event: "*", schema: "public", table: "submissions" }, () => {
       loadSubmissions(activeQuizId);
     })
     .on("postgres_changes", { event: "UPDATE", schema: "public", table: "settings" }, (payload) => {
       if (payload.new.tv_secret_key !== tvKeyParam) {
-        window.location.reload(); // Immediately locks out revoked link
+        window.location.reload();
       }
     })
     .subscribe();
@@ -372,7 +368,6 @@ function openBreakdown(subId) {
 function closeModal() {
   document.getElementById("breakdown-modal").classList.add("hidden");
 }
-
 // ==========================================
 // 5. HIDDEN TEACHER ADMIN PANEL (?mode=admin)
 // ==========================================
@@ -416,9 +411,32 @@ function renderAdminDashboard() {
         </div>
       </div>
 
-      <!-- Create New Quiz -->
+      <!-- Quick Import Quiz via JSON or .json File -->
       <div class="card">
-        <h3>Create New Quiz</h3>
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+          <h3>Import Quiz via JSON / File</h3>
+          <button class="btn btn-sm btn-outline" onclick="fillSampleJson()">Fill Sample Format</button>
+        </div>
+        <p class="muted" style="margin-bottom:10px;">Upload a <strong>.json</strong> file or paste your quiz JSON below to publish instantly.</p>
+        
+        <input type="file" id="json-file-input" accept=".json,application/json" onchange="handleJsonFileUpload(event)" style="margin-bottom:12px; color: var(--muted);" />
+        
+        <textarea id="json-quiz-input" rows="8" placeholder='{
+  "title": "Class 12 Accountancy - Issue of Shares",
+  "questions": [
+    {
+      "q": "Maximum amount of discount on reissue of forfeited shares cannot exceed:",
+      "options": ["10% of face value", "Amount forfeited on those shares", "Paid-up value", "Called-up value"],
+      "answer": 1
+    }
+  ]
+}'></textarea>
+        <button class="btn btn-success btn-full" onclick="importQuizFromJson()">Import & Publish JSON Quiz</button>
+      </div>
+
+      <!-- Create New Quiz Manually -->
+      <div class="card">
+        <h3>Or Build Quiz Question-by-Question</h3>
         <input type="text" id="new-quiz-title" placeholder="Quiz Title (e.g. Class 12 Macroeconomics - National Income)" />
         <div id="admin-questions-builder"></div>
         <div style="display:flex; gap:10px; margin-top: 10px; flex-wrap:wrap;">
@@ -451,6 +469,95 @@ function renderAdminDashboard() {
   addQuestionField();
 }
 
+// ==========================================
+// JSON FILE UPLOAD & PASTE HANDLERS
+// ==========================================
+function handleJsonFileUpload(event) {
+  const file = event.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = (e) => {
+    document.getElementById("json-quiz-input").value = e.target.result;
+  };
+  reader.readAsText(file);
+}
+
+function fillSampleJson() {
+  const sample = {
+    title: "Class 12 Macroeconomics - Money & Banking",
+    questions: [
+      {
+        q: "Who is the sole authority to issue currency notes in India (except ₹1 note)?",
+        options: ["Ministry of Finance", "State Bank of India", "Reserve Bank of India", "NITI Aayog"],
+        answer: 2
+      },
+      {
+        q: "If LRR is 20%, what is the value of the Money Multiplier?",
+        options: ["2", "5", "10", "20"],
+        answer: 1
+      }
+    ]
+  };
+  document.getElementById("json-quiz-input").value = JSON.stringify(sample, null, 2);
+}
+
+async function importQuizFromJson() {
+  const raw = document.getElementById("json-quiz-input").value.trim();
+  if (!raw) return alert("Please paste JSON or select a .json file first!");
+
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    return alert("Invalid JSON format! Check for missing commas or quotes.\n\nError: " + err.message);
+  }
+
+  let title = "";
+  let questions = [];
+
+  if (Array.isArray(parsed)) {
+    title = prompt("Enter a Quiz Title for these " + parsed.length + " questions:");
+    if (!title || !title.trim()) return;
+    title = title.trim();
+    questions = parsed;
+  } else if (parsed && typeof parsed === "object") {
+    title = (parsed.title || "").trim();
+    questions = parsed.questions || [];
+    if (!title) {
+      title = prompt("Enter a Quiz Title:");
+      if (!title || !title.trim()) return;
+      title = title.trim();
+    }
+  }
+
+  if (!Array.isArray(questions) || questions.length === 0) {
+    return alert("No questions found in JSON! Make sure there is a 'questions' array.");
+  }
+
+  for (let i = 0; i < questions.length; i++) {
+    const item = questions[i];
+    if (!item.q || !Array.isArray(item.options) || item.options.length < 2 || typeof item.answer !== "number") {
+      return alert(`Question #${i + 1} is invalid. Each item needs "q", "options" array, and numeric "answer" index (0 for Option A, 1 for B, 2 for C, 3 for D).`);
+    }
+  }
+
+  const newId = "quiz_" + Date.now();
+  const { error } = await db.from("quizzes").insert([{
+    id: newId,
+    title,
+    is_active: true,
+    questions
+  }]);
+
+  if (error) return alert("Database error: " + error.message);
+
+  alert(`Successfully imported "${title}" (${questions.length} questions)!`);
+  window.location.reload();
+}
+
+// ==========================================
+// MANUAL QUESTION BUILDER & QUIZ CONTROLS
+// ==========================================
 let builderCount = 0;
 function addQuestionField() {
   builderCount++;
