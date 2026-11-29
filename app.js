@@ -1,0 +1,577 @@
+// ==========================================
+// 1. SUPABASE CONFIGURATION
+// ==========================================
+const SUPABASE_URL = "https://ouwzoxqhrxzgcuvcyesv.supabase.co";
+const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im91d3pveHFocnh6Z2N1dmN5ZXN2Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTU5NzcyNzIsImV4cCI6MjExMTU1MzI3Mn0.PGJigRp5C-3dNTXazChA8F-dqRE5m4U9nh3_rTOTg_E";
+
+const db = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+
+// URL Routing Parameters
+const params = new URLSearchParams(window.location.search);
+const mode = params.get("mode");      // 'tv' | 'admin' | null (student)
+const tvKeyParam = params.get("key"); // Secret key for Smart Board
+const quizParam = params.get("quiz"); // Direct quiz ID from QR scan
+
+let appSettings = null;
+let allQuizzes = [];
+let activeQuizId = null;
+let submissions = [];
+
+// ==========================================
+// 2. INITIALIZE APP
+// ==========================================
+async function init() {
+  try {
+    const { data: settingsData, error: settingsErr } = await db
+      .from("settings")
+      .select("*")
+      .eq("id", 1)
+      .single();
+
+    if (settingsErr) throw settingsErr;
+    appSettings = settingsData;
+
+    const { data: quizzesData, error: quizzesErr } = await db
+      .from("quizzes")
+      .select("*")
+      .order("created_at", { ascending: false });
+
+    if (quizzesErr) throw quizzesErr;
+    allQuizzes = quizzesData || [];
+
+    const liveQuizzes = allQuizzes.filter(q => q.is_active);
+    activeQuizId = quizParam || (liveQuizzes[0] ? liveQuizzes[0].id : null);
+
+    if (mode === "admin") {
+      renderAdminLogin();
+    } else if (mode === "tv") {
+      verifyAndRenderSmartBoard();
+    } else {
+      renderStudentPortal();
+    }
+  } catch (err) {
+    document.getElementById("app").innerHTML = `
+      <div class="container" style="margin-top:60px;">
+        <div class="card" style="border-color: var(--danger);">
+          <h3 style="color: var(--danger); margin-bottom:8px;">Database Connection Error</h3>
+          <p class="muted">Make sure you ran the SQL setup script in Supabase SQL Editor and have an active internet connection.</p>
+          <p class="muted" style="margin-top:8px; font-size:0.8rem;">Details: ${err.message}</p>
+        </div>
+      </div>`;
+  }
+}
+
+// ==========================================
+// 3. STUDENT VIEW (MOBILE / QR CODE ONLY)
+// ==========================================
+function renderStudentPortal() {
+  const app = document.getElementById("app");
+  const liveQuizzes = allQuizzes.filter(q => q.is_active);
+
+  // Direct entry when student scans a quiz QR code
+  if (quizParam) {
+    const targetQuiz = liveQuizzes.find(q => q.id === quizParam);
+    if (!targetQuiz) {
+      app.innerHTML = `
+        <div class="container">
+          <div class="brand-header">
+            <span class="brand-badge">FUTURE TRACK COACHING</span>
+            <h1>Live Quizzes</h1>
+          </div>
+          <div class="card" style="text-align:center;">
+            <p>This quiz is currently closed or not active.</p>
+          </div>
+        </div>`;
+      return;
+    }
+    renderStudentNameEntry(targetQuiz);
+    return;
+  }
+
+  // Fallback list showing ONLY live quizzes
+  app.innerHTML = `
+    <div class="container">
+      <div class="brand-header">
+        <span class="brand-badge"><span class="live-dot"></span>FUTURE TRACK COACHING</span>
+        <h1>Live Quizzes</h1>
+        <p class="muted">Select an active test below or scan the Smart Board QR code</p>
+      </div>
+      ${liveQuizzes.length === 0
+        ? `<div class="card" style="text-align:center;"><p class="muted">No live quiz active right now. Wait for Sir to start the test.</p></div>`
+        : liveQuizzes.map(q => `
+            <div class="card quiz-item">
+              <div>
+                <h3>${escapeHtml(q.title)}</h3>
+                <p class="muted">${q.questions.length} Questions</p>
+              </div>
+              <button class="btn" onclick="startQuizById('${q.id}')">Join</button>
+            </div>
+          `).join("")
+      }
+    </div>`;
+}
+
+function startQuizById(id) {
+  const quiz = allQuizzes.find(q => q.id === id);
+  if (quiz) renderStudentNameEntry(quiz);
+}
+
+function renderStudentNameEntry(quiz) {
+  const app = document.getElementById("app");
+  app.innerHTML = `
+    <div class="container">
+      <div class="brand-header">
+        <span class="brand-badge"><span class="live-dot"></span>FUTURE TRACK COACHING</span>
+        <h1>${escapeHtml(quiz.title)}</h1>
+        <p class="muted">${quiz.questions.length} Questions • Timer starts when you tap Start</p>
+      </div>
+      <div class="card">
+        <label><strong>Enter Your Full Name</strong></label>
+        <input type="text" id="student-name-input" placeholder="e.g. Aarav Sharma" autocomplete="name" />
+        <button class="btn btn-full" onclick="beginStudentTest('${quiz.id}')">Start Quiz Now</button>
+      </div>
+    </div>`;
+}
+
+let studentAnswers = {};
+let testStartTime = 0;
+
+function beginStudentTest(quizId) {
+  const nameInput = document.getElementById("student-name-input").value.trim();
+  if (!nameInput) return alert("Please enter your name first!");
+
+  const quiz = allQuizzes.find(q => q.id === quizId);
+  studentAnswers = {};
+  testStartTime = Date.now();
+
+  const app = document.getElementById("app");
+  app.innerHTML = `
+    <div class="container">
+      <div class="brand-header">
+        <span class="brand-badge"><span class="live-dot"></span>TEST IN PROGRESS</span>
+        <h1>${escapeHtml(quiz.title)}</h1>
+        <p class="muted">Student: <strong>${escapeHtml(nameInput)}</strong></p>
+      </div>
+      <div id="questions-container">
+        ${quiz.questions.map((item, qIdx) => `
+          <div class="card question-block">
+            <div class="question-title">Q${qIdx + 1}. ${escapeHtml(item.q)}</div>
+            ${item.options.map((opt, optIdx) => `
+              <button class="option-btn" id="opt-${qIdx}-${optIdx}" onclick="selectOption(${qIdx}, ${optIdx}, ${item.options.length})">
+                <strong>${String.fromCharCode(65 + optIdx)}.</strong> ${escapeHtml(opt)}
+              </button>
+            `).join("")}
+          </div>
+        `).join("")}
+      </div>
+      <button class="btn btn-success btn-full" id="submit-quiz-btn" onclick="submitStudentTest('${quiz.id}')">
+        Submit Answers to Smart Board
+      </button>
+    </div>`;
+
+  window.currentStudentName = nameInput;
+}
+
+function selectOption(qIdx, optIdx, totalOpts) {
+  studentAnswers[qIdx] = optIdx;
+  for (let i = 0; i < totalOpts; i++) {
+    document.getElementById(`opt-${qIdx}-${i}`).classList.remove("selected");
+  }
+  document.getElementById(`opt-${qIdx}-${optIdx}`).classList.add("selected");
+}
+
+async function submitStudentTest(quizId) {
+  const quiz = allQuizzes.find(q => q.id === quizId);
+  const studentName = window.currentStudentName || "Student";
+  const timeTaken = Math.max(1, Math.round((Date.now() - testStartTime) / 1000));
+
+  let score = 0;
+  const detailedAnswers = quiz.questions.map((q, idx) => {
+    const selected = studentAnswers[idx] !== undefined ? studentAnswers[idx] : -1;
+    const isCorrect = selected === q.answer;
+    if (isCorrect) score++;
+    return {
+      question: q.q,
+      options: q.options,
+      selected,
+      correct: q.answer,
+      isCorrect
+    };
+  });
+
+  const btn = document.getElementById("submit-quiz-btn");
+  btn.disabled = true;
+  btn.innerText = "Sending Result to Smart Board...";
+
+  const { error } = await db.from("submissions").insert([{
+    quiz_id: quizId,
+    student_name: studentName,
+    score,
+    total: quiz.questions.length,
+    time_taken: timeTaken,
+    answers: detailedAnswers
+  }]);
+
+  if (error) {
+    alert("Submission failed. Please check your internet and tap Submit again.");
+    btn.disabled = false;
+    btn.innerText = "Submit Answers to Smart Board";
+    return;
+  }
+
+  document.getElementById("app").innerHTML = `
+    <div class="container">
+      <div class="card" style="text-align:center; padding: 42px 20px;">
+        <span class="brand-badge">RESULT SENT TO SMART BOARD</span>
+        <h1 style="margin: 12px 0;">Well Done, ${escapeHtml(studentName)}!</h1>
+        <p style="font-size: 1.4rem; margin-bottom: 8px; color: var(--success);">
+          Score: <strong>${score} / ${quiz.questions.length}</strong>
+        </p>
+        <p class="muted">Total Time Taken: <strong>${formatTime(timeTaken)}</strong></p>
+        <p class="muted" style="margin-top: 22px;">Look at the Classroom Smart Board for live rankings and full review!</p>
+      </div>
+    </div>`;
+}
+
+// ==========================================
+// 4. PRIVATE SMART BOARD / TV VIEW
+// ==========================================
+async function verifyAndRenderSmartBoard() {
+  const app = document.getElementById("app");
+  if (!tvKeyParam || tvKeyParam !== appSettings.tv_secret_key) {
+    app.innerHTML = `
+      <div class="container" style="margin-top: 80px;">
+        <div class="card" style="text-align:center; border-color: var(--danger);">
+          <span class="brand-badge" style="color: var(--danger); border-color: var(--danger);">ACCESS DENIED</span>
+          <h2 style="color: var(--danger); margin-bottom: 10px;">Unauthorized Smart Board Link</h2>
+          <p class="muted">This Smart Board link is invalid or has been replaced by the Admin. Request the new link from Admin.</p>
+        </div>
+      </div>`;
+    return;
+  }
+
+  const liveQuizzes = allQuizzes.filter(q => q.is_active);
+  if (!activeQuizId && liveQuizzes.length > 0) activeQuizId = liveQuizzes[0].id;
+
+  app.innerHTML = `
+    <div class="tv-container">
+      <div class="tv-top">
+        <div>
+          <span class="brand-badge"><span class="live-dot"></span>FUTURE TRACK COACHING • SMART BOARD</span>
+          <h1 style="font-size: 1.85rem; margin-bottom: 10px;">Live Classroom Results</h1>
+          <select id="tv-quiz-selector" style="max-width: 440px; margin: 0;" onchange="switchTvQuiz(this.value)">
+            ${liveQuizzes.map(q => `<option value="${q.id}" ${q.id === activeQuizId ? "selected" : ""}>${escapeHtml(q.title)}</option>`).join("")}
+          </select>
+        </div>
+        <div class="tv-qr-box">
+          <div id="tv-qrcode"></div>
+          <div>
+            <strong style="font-size: 1.15rem; display:block; margin-bottom: 4px;">Scan QR to Join</strong>
+            <span style="font-size: 0.88rem; color: #475569; display:block;">Open phone camera</span>
+            <span style="font-size: 0.88rem; color: #475569; display:block;">& solve live test</span>
+          </div>
+        </div>
+      </div>
+
+      <div id="tv-leaderboard"></div>
+    </div>`;
+
+  generateTvQrCode(activeQuizId);
+  await loadSubmissions(activeQuizId);
+
+  // Realtime WebSocket listener for instant Smart Board updates
+  db.channel("smartboard-live")
+    .on("postgres_changes", { event: "*", schema: "public", table: "submissions" }, () => {
+      loadSubmissions(activeQuizId);
+    })
+    .on("postgres_changes", { event: "UPDATE", schema: "public", table: "settings" }, (payload) => {
+      if (payload.new.tv_secret_key !== tvKeyParam) {
+        window.location.reload(); // Immediately locks out revoked link
+      }
+    })
+    .subscribe();
+}
+
+function generateTvQrCode(quizId) {
+  const qrContainer = document.getElementById("tv-qrcode");
+  if (!qrContainer || !quizId) return;
+  qrContainer.innerHTML = "";
+  const baseUrl = window.location.origin + window.location.pathname;
+  const studentJoinUrl = `${baseUrl}?quiz=${encodeURIComponent(quizId)}`;
+  new QRCode(qrContainer, { text: studentJoinUrl, width: 112, height: 112 });
+}
+
+async function switchTvQuiz(newQuizId) {
+  activeQuizId = newQuizId;
+  generateTvQrCode(newQuizId);
+  await loadSubmissions(newQuizId);
+}
+
+async function loadSubmissions(quizId) {
+  if (!quizId) return;
+  const { data } = await db
+    .from("submissions")
+    .select("*")
+    .eq("quiz_id", quizId)
+    .order("score", { ascending: false })
+    .order("time_taken", { ascending: true });
+
+  submissions = data || [];
+  const board = document.getElementById("tv-leaderboard");
+  if (!board) return;
+
+  if (submissions.length === 0) {
+    board.innerHTML = `
+      <div class="card" style="text-align:center; padding: 60px 20px;">
+        <p class="muted" style="font-size: 1.25rem;">Waiting for students to scan the QR code and submit their answers...</p>
+      </div>`;
+    return;
+  }
+
+  board.innerHTML = submissions.map((sub, index) => {
+    const rankClass = index === 0 ? "rank-1" : index === 1 ? "rank-2" : index === 2 ? "rank-3" : "";
+    return `
+      <div class="leaderboard-row" onclick="openBreakdown('${sub.id}')">
+        <div class="rank-badge ${rankClass}">#${index + 1}</div>
+        <div>
+          <div class="student-title">${escapeHtml(sub.student_name)}</div>
+          <div class="muted">Tap to open question-by-question sheet</div>
+        </div>
+        <div class="stat-pill" style="color: var(--success);">${sub.score} / ${sub.total} Correct</div>
+        <div class="stat-pill hide-mobile">⏱ ${formatTime(sub.time_taken)}</div>
+        <div class="hide-mobile"><button class="btn btn-outline btn-sm">Open Result</button></div>
+      </div>`;
+  }).join("");
+}
+
+function openBreakdown(subId) {
+  const sub = submissions.find(s => s.id === subId);
+  if (!sub) return;
+
+  document.getElementById("modal-student-name").innerText = sub.student_name;
+  document.getElementById("modal-student-meta").innerText =
+    `Final Score: ${sub.score}/${sub.total} • Overall Time Taken: ${formatTime(sub.time_taken)}`;
+
+  const list = document.getElementById("modal-questions-list");
+  list.innerHTML = sub.answers.map((ans, idx) => {
+    const pickedText = ans.selected >= 0 ? ans.options[ans.selected] : "Not Answered";
+    const correctText = ans.options[ans.correct];
+    return `
+      <div class="review-item ${ans.isCorrect ? "correct" : "wrong"}">
+        <div style="font-weight: 600; margin-bottom: 6px;">Q${idx + 1}. ${escapeHtml(ans.question)}</div>
+        <div style="font-size: 0.94rem;">
+          Student Answer: <strong style="color:${ans.isCorrect ? "var(--success)" : "var(--danger)"}">${escapeHtml(pickedText)}</strong>
+          ${!ans.isCorrect ? `<br/>Correct Answer: <strong style="color:var(--success)">${escapeHtml(correctText)}</strong>` : ""}
+        </div>
+      </div>`;
+  }).join("");
+
+  document.getElementById("breakdown-modal").classList.remove("hidden");
+}
+
+function closeModal() {
+  document.getElementById("breakdown-modal").classList.add("hidden");
+}
+
+// ==========================================
+// 5. HIDDEN TEACHER ADMIN PANEL (?mode=admin)
+// ==========================================
+function renderAdminLogin() {
+  document.getElementById("app").innerHTML = `
+    <div class="container" style="margin-top: 60px;">
+      <div class="card">
+        <span class="brand-badge">TEACHER ADMIN</span>
+        <h2 style="margin-bottom: 12px;">Future Track Coaching Admin</h2>
+        <input type="password" id="admin-pin-input" placeholder="Enter Admin PIN (Default: 1234)" onkeyup="if(event.key==='Enter') checkAdminPin()" />
+        <button class="btn btn-full" onclick="checkAdminPin()">Unlock Admin Dashboard</button>
+      </div>
+    </div>`;
+}
+
+function checkAdminPin() {
+  const pin = document.getElementById("admin-pin-input").value.trim();
+  if (pin !== appSettings.admin_pin) return alert("Wrong Admin PIN!");
+  renderAdminDashboard();
+}
+
+function renderAdminDashboard() {
+  const baseUrl = window.location.origin + window.location.pathname;
+  const tvLink = `${baseUrl}?mode=tv&key=${appSettings.tv_secret_key}`;
+
+  document.getElementById("app").innerHTML = `
+    <div class="container" style="max-width: 920px;">
+      <div class="brand-header">
+        <span class="brand-badge">ADMIN CONTROL PANEL</span>
+        <h1>Future Track Coaching Live Quizzes</h1>
+      </div>
+
+      <!-- Private Smart Board Link Control -->
+      <div class="card">
+        <h3>Private Smart Board Link (Operator Only)</h3>
+        <p class="muted" style="margin: 6px 0 12px;">Share this link ONLY with the Smart Board operator. Generating a new link immediately blocks any previously shared link.</p>
+        <input type="text" id="tv-link-box" value="${tvLink}" readonly />
+        <div style="display:flex; gap:10px; flex-wrap:wrap;">
+          <button class="btn" onclick="copyTvLink()">Copy Smart Board Link</button>
+          <button class="btn btn-danger" onclick="rotateTvSecretKey()">Generate New Link (Block Old)</button>
+        </div>
+      </div>
+
+      <!-- Create New Quiz -->
+      <div class="card">
+        <h3>Create New Quiz</h3>
+        <input type="text" id="new-quiz-title" placeholder="Quiz Title (e.g. Class 12 Macroeconomics - National Income)" />
+        <div id="admin-questions-builder"></div>
+        <div style="display:flex; gap:10px; margin-top: 10px; flex-wrap:wrap;">
+          <button class="btn btn-outline" onclick="addQuestionField()">+ Add Another Question</button>
+          <button class="btn btn-success" onclick="saveNewQuiz()">Save & Publish Quiz</button>
+        </div>
+      </div>
+
+      <!-- Manage Existing Quizzes -->
+      <div class="card">
+        <h3 style="margin-bottom: 14px;">Manage Quizzes, Student QRs & Results</h3>
+        ${allQuizzes.map(q => `
+          <div class="quiz-item" style="padding: 14px 0; border-bottom: 1px solid var(--border); flex-wrap: wrap;">
+            <div>
+              <strong>${escapeHtml(q.title)}</strong>
+              <span class="brand-badge" style="margin-left:8px;">${q.is_active ? "LIVE" : "HIDDEN"}</span>
+              <div class="muted">${q.questions.length} Questions</div>
+            </div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <button class="btn btn-sm" onclick="openAdminQr('${q.id}', '${escapeHtml(q.title).replace(/'/g, "\\'")}')">Student QR</button>
+              <button class="btn btn-sm btn-outline" onclick="toggleQuizActive('${q.id}', ${!q.is_active})">${q.is_active ? "Hide" : "Make Live"}</button>
+              <button class="btn btn-sm btn-danger" onclick="clearQuizResults('${q.id}')">Clear Board</button>
+            </div>
+          </div>
+        `).join("")}
+      </div>
+    </div>`;
+
+  builderCount = 0;
+  addQuestionField();
+}
+
+let builderCount = 0;
+function addQuestionField() {
+  builderCount++;
+  const container = document.getElementById("admin-questions-builder");
+  const div = document.createElement("div");
+  div.className = "review-item";
+  div.innerHTML = `
+    <strong>Question ${builderCount}</strong>
+    <input type="text" class="q-text" placeholder="Enter question text..." />
+    <div class="grid-2">
+      <input type="text" class="q-opt0" placeholder="Option A" />
+      <input type="text" class="q-opt1" placeholder="Option B" />
+      <input type="text" class="q-opt2" placeholder="Option C" />
+      <input type="text" class="q-opt3" placeholder="Option D" />
+    </div>
+    <label class="muted">Correct Option:</label>
+    <select class="q-ans">
+      <option value="0">Option A</option>
+      <option value="1">Option B</option>
+      <option value="2">Option C</option>
+      <option value="3">Option D</option>
+    </select>`;
+  container.appendChild(div);
+}
+
+async function saveNewQuiz() {
+  const title = document.getElementById("new-quiz-title").value.trim();
+  if (!title) return alert("Enter a quiz title!");
+
+  const blocks = document.querySelectorAll("#admin-questions-builder .review-item");
+  const questions = [];
+  blocks.forEach(b => {
+    const q = b.querySelector(".q-text").value.trim();
+    const options = [
+      b.querySelector(".q-opt0").value.trim(),
+      b.querySelector(".q-opt1").value.trim(),
+      b.querySelector(".q-opt2").value.trim(),
+      b.querySelector(".q-opt3").value.trim()
+    ];
+    const answer = parseInt(b.querySelector(".q-ans").value, 10);
+    if (q && options.every(o => o !== "")) {
+      questions.push({ q, options, answer });
+    }
+  });
+
+  if (questions.length === 0) return alert("Add at least 1 complete question with all 4 options!");
+
+  const newId = "quiz_" + Date.now();
+  const { error } = await db.from("quizzes").insert([{ id: newId, title, is_active: true, questions }]);
+  if (error) return alert("Error saving quiz: " + error.message);
+
+  alert("Quiz published successfully!");
+  window.location.reload();
+}
+
+async function toggleQuizActive(quizId, makeActive) {
+  await db.from("quizzes").update({ is_active: makeActive }).eq("id", quizId);
+  window.location.reload();
+}
+
+async function clearQuizResults(quizId) {
+  if (!confirm("Delete all student submissions for this quiz?")) return;
+  await db.from("submissions").delete().eq("quiz_id", quizId);
+  alert("Smart Board cleared for this quiz!");
+}
+
+function copyTvLink() {
+  const box = document.getElementById("tv-link-box");
+  box.select();
+  navigator.clipboard.writeText(box.value);
+  alert("Private Smart Board link copied!");
+}
+
+async function rotateTvSecretKey() {
+  const newKey = "ftc-" + Math.random().toString(36).substring(2, 10);
+  await db.from("settings").update({ tv_secret_key: newKey }).eq("id", 1);
+  appSettings.tv_secret_key = newKey;
+  renderAdminDashboard();
+  alert("New Smart Board link generated! Any previous link is now blocked.");
+}
+
+function openAdminQr(quizId, title) {
+  const baseUrl = window.location.origin + window.location.pathname;
+  const studentUrl = `${baseUrl}?quiz=${encodeURIComponent(quizId)}`;
+  document.getElementById("qr-modal-title").innerText = title;
+  document.getElementById("admin-qr-link").value = studentUrl;
+
+  const box = document.getElementById("admin-qr-box");
+  box.innerHTML = "";
+  new QRCode(box, { text: studentUrl, width: 180, height: 180 });
+  document.getElementById("qr-modal").classList.remove("hidden");
+}
+
+function closeQrModal() {
+  document.getElementById("qr-modal").classList.add("hidden");
+}
+
+function copyAdminQuizLink() {
+  const input = document.getElementById("admin-qr-link");
+  input.select();
+  navigator.clipboard.writeText(input.value);
+  alert("Student QR link copied!");
+}
+
+// ==========================================
+// 6. HELPERS
+// ==========================================
+function formatTime(sec) {
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return m > 0 ? `${m}m ${s}s` : `${s}s`;
+}
+
+function escapeHtml(str) {
+  if (str === null || str === undefined) return "";
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#039;");
+}
+
+init();
