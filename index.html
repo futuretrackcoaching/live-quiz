@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Future Track Coaching Live Quizzes</title>
+  <link rel="stylesheet" href="style.css" />
+  <!-- Supabase JS SDK -->
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <!-- QR Code Generator -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+</head>
+<body>
+  <div id="app">
+    <div class="loader-screen">
+      <div class="spinner"></div>
+      <p>Connecting to Future Track Live Server...</p>
+    </div>
+  </div>
+
+  <!-- Question-by-Question Result Modal (Smart Board) -->
+  <div id="breakdown-modal" class="modal hidden" onclick="if(event.target===this) closeModal()">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <span class="brand-badge">DETAILED ANSWER SHEET</span>
+          <h2 id="modal-student-name">Student Name</h2>
+          <p id="modal-student-meta" class="muted"></p>
+        </div>
+        <button class="btn-close" onclick="closeModal()">✕</button>
+      </div>
+      <div id="modal-questions-list" class="breakdown-list"></div>
+    </div>
+  </div>
+
+  <!-- QR Preview Modal (Admin Panel) -->
+  <div id="qr-modal" class="modal hidden" onclick="if(event.target===this) closeQrModal()">
+    <div class="modal-card" style="max-width: 420px; text-align: center;">
+      <div class="modal-header">
+        <h3 id="qr-modal-title">Student Quiz QR</h3>
+        <button class="btn-close" onclick="closeQrModal()">✕</button>
+      </div>
+      <div id="admin-qr-box" style="background: white; padding: 18px; border-radius: 14px; display: inline-block; margin: 12px 0;"></div>
+      <p class="muted" style="margin-bottom: 14px;">Students scan this QR code to open the quiz directly on their phones.</p>
+      <input type="text" id="admin-qr-link" readonly style="text-align: center; font-size: 0.85rem;" />
+      <button class="btn btn-full" onclick="copyAdminQuizLink()">Copy Student Quiz Link</button>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
