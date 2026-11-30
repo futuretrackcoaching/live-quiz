@@ -26,7 +26,7 @@ function getDeviceId() {
   return id;
 }
 
-// Fetch student's public IPv4 address silently
+// Fetch student's public IPv4 address silently for backend logging
 async function getPublicIp() {
   try {
     const controller = new AbortController();
@@ -97,8 +97,8 @@ function routeApp() {
 // ==========================================
 // 3. STUDENT VIEW (SHUFFLED OPTIONS, 1-ATTEMPT LOCK, ANTI-CHEAT)
 // ==========================================
-let studentAnswers = {};     // Maps qIdx -> originalOptionIndex
-let shuffledOrderMap = {};   // Maps qIdx -> array of original option indices [2, 0, 3, 1]
+let studentAnswers = {};
+let shuffledOrderMap = {};
 let testStartTime = 0;
 let currentSubmissionId = null;
 let activeStudentQuiz = null;
@@ -384,7 +384,7 @@ function renderActiveQuestionsScreen() {
   const nameInput = window.currentStudentName;
   const app = document.getElementById("app");
 
-  const watermarkText = Array(18).fill(`${escapeHtml(nameInput)} • ${escapeHtml(currentStudentIp)}`).join("   ");
+  const watermarkText = Array(18).fill(`${escapeHtml(nameInput)} • FUTURE TRACK COACHING`).join("   ");
 
   app.innerHTML = `
     <div class="watermark-overlay">${watermarkText}</div>
@@ -620,34 +620,23 @@ async function loadSubmissions(quizId) {
     return;
   }
 
-  const ipCounts = {};
-  submissions.forEach(s => {
-    if (s.student_ip && s.student_ip !== "Unknown") {
-      ipCounts[s.student_ip] = (ipCounts[s.student_ip] || 0) + 1;
-    }
-  });
-
   board.innerHTML = submissions.map((sub, index) => {
     const rankClass = index === 0 ? "rank-1" : index === 1 ? "rank-2" : index === 2 ? "rank-3" : "";
     const attempted = (sub.answers || []).filter(a => a.selected >= 0).length;
-    const isLive = sub.status === "in_progress" && attempted < sub.total;
+    const blankCount = Math.max(0, sub.total - attempted);
+    const isLive = sub.status === "in_progress";
 
     const statusBadge = isLive
-      ? `<span class="live-status-pill status-live">● SOLVING (${attempted}/${sub.total})</span>`
-      : `<span class="live-status-pill status-done">✓ FINISHED</span>`;
+      ? `<span class="live-status-pill status-live">● ATTEMPTED ${attempted}/${sub.total}${blankCount > 0 ? ` • ${blankCount} BLANK` : ""}</span>`
+      : `<span class="live-status-pill status-done">✓ ATTEMPTED ${attempted}/${sub.total}${blankCount > 0 ? ` • ${blankCount} LEFT BLANK` : " • ALL ATTEMPTED"}</span>`;
 
     const cheatBadge = (sub.tab_switches || 0) > 0
       ? `<span class="alert-pill">⚠️ LEFT SCREEN (${sub.tab_switches}x)</span>`
       : "";
 
-    const isSharedIp = sub.student_ip && sub.student_ip !== "Unknown" && ipCounts[sub.student_ip] > 1;
-    const ipBadge = sub.student_ip && sub.student_ip !== "Unknown"
-      ? `<span class="ip-pill" style="${isSharedIp ? "border-color:var(--warning);color:#fbbf24;" : ""}">IP: ${escapeHtml(sub.student_ip)}${isSharedIp ? " (Shared)" : ""}</span>`
-      : "";
-
+    // Highlight attempted questions in green ONLY (do not show right/wrong on small card)
     const miniBoxes = (sub.answers || []).map((ans, qIdx) => {
-      let cls = "";
-      if (ans.selected >= 0) cls = ans.isCorrect ? "right" : "wrong";
+      const cls = ans.selected >= 0 ? "right" : "";
       return `<span class="q-box ${cls}">${qIdx + 1}</span>`;
     }).join("");
 
@@ -657,12 +646,12 @@ async function loadSubmissions(quizId) {
         <div>
           <div class="student-header-line">
             <span class="student-title">${escapeHtml(sub.student_name)}</span>
-            ${statusBadge} ${cheatBadge} ${ipBadge}
+            ${statusBadge} ${cheatBadge}
           </div>
           <div class="q-mini-grid">${miniBoxes}</div>
         </div>
         <div class="row-right-stats">
-          <div class="score-pill">${sub.score} / ${sub.total} Correct</div>
+          <div class="score-pill">${sub.score} / ${sub.total} Score</div>
           <div class="time-pill">${isLive ? "In Progress" : "⏱ " + formatTime(sub.time_taken)}</div>
           <button class="btn btn-outline btn-sm hide-mobile">Open Sheet</button>
         </div>
@@ -674,15 +663,18 @@ function openBreakdown(subId) {
   const sub = submissions.find(s => s.id === subId);
   if (!sub) return;
 
+  const attempted = (sub.answers || []).filter(a => a.selected >= 0).length;
+  const blankCount = Math.max(0, sub.total - attempted);
   const isLive = sub.status === "in_progress";
+
   document.getElementById("modal-student-name").innerText = sub.student_name;
   document.getElementById("modal-student-meta").innerText =
-    `${isLive ? "Live Progress" : "Final Score"}: ${sub.score}/${sub.total} • Time: ${formatTime(sub.time_taken)} • IP: ${sub.student_ip || "Unknown"} • Screen Exits: ${sub.tab_switches || 0}`;
+    `${isLive ? "Live Score" : "Final Score"}: ${sub.score}/${sub.total} • Attempted: ${attempted}/${sub.total} (${blankCount} Blank) • Time: ${formatTime(sub.time_taken)} • Screen Exits: ${sub.tab_switches || 0}`;
 
   const list = document.getElementById("modal-questions-list");
   list.innerHTML = sub.answers.map((ans, idx) => {
     const isUnanswered = ans.selected < 0;
-    const pickedText = isUnanswered ? "Not Attempted Yet" : ans.options[ans.selected];
+    const pickedText = isUnanswered ? "Left Blank (Not Attempted)" : ans.options[ans.selected];
     const correctText = ans.options[ans.correct];
     const cardClass = isUnanswered ? "" : (ans.isCorrect ? "correct" : "wrong");
     const colorStyle = isUnanswered ? "var(--muted)" : (ans.isCorrect ? "var(--success)" : "var(--danger)");
@@ -972,21 +964,24 @@ async function openQuizAnalytics(quizId) {
 
     <div class="analytics-section">
       <h4>Student Entries (${rows.length})</h4>
-      ${rows.map(sub => `
-        <div class="quiz-item" style="padding:10px 0; border-bottom:1px solid var(--border); flex-wrap:wrap;">
-          <div>
-            <strong>${escapeHtml(sub.student_name)}</strong>
-            <span class="muted"> • Score: ${sub.score}/${sub.total} • Time: ${formatTime(sub.time_taken)}</span>
-            <div class="muted" style="font-size:0.8rem;">
-              IP: ${escapeHtml(sub.student_ip || "Unknown")} • Screen Exits: ${sub.tab_switches || 0} • Status: ${sub.status}
+      ${rows.map(sub => {
+        const att = (sub.answers || []).filter(a => a.selected >= 0).length;
+        const blk = Math.max(0, sub.total - att);
+        return `
+          <div class="quiz-item" style="padding:10px 0; border-bottom:1px solid var(--border); flex-wrap:wrap;">
+            <div>
+              <strong>${escapeHtml(sub.student_name)}</strong>
+              <span class="muted"> • Score: ${sub.score}/${sub.total} • Attempted: ${att}/${sub.total} (${blk} Blank) • Time: ${formatTime(sub.time_taken)}</span>
+              <div class="muted" style="font-size:0.8rem;">
+                Screen Exits: ${sub.tab_switches || 0} • Status: ${sub.status}
+              </div>
             </div>
-          </div>
-          ${isAdminView ? `
-            <button class="btn btn-sm btn-danger" onclick="deleteSingleStudent('${sub.id}', '${escapeHtml(sub.student_name).replace(/'/g, "\\'")}')">
-              🗑️ Delete Entry
-            </button>` : ""}
-        </div>
-      `).join("")}
+            ${isAdminView ? `
+              <button class="btn btn-sm btn-danger" onclick="deleteSingleStudent('${sub.id}', '${escapeHtml(sub.student_name).replace(/'/g, "\\'")}')">
+                🗑️ Delete Entry
+              </button>` : ""}
+          </div>`;
+      }).join("")}
     </div>
   `;
 }
