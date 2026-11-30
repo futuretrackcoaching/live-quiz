@@ -62,7 +62,7 @@ async function init() {
 }
 
 // ==========================================
-// 3. STUDENT VIEW (MOBILE / QR CODE ONLY)
+// 3. STUDENT VIEW (LIVE QUESTION STREAMING)
 // ==========================================
 function renderStudentPortal() {
   const app = document.getElementById("app");
@@ -121,39 +121,82 @@ function renderStudentNameEntry(quiz) {
       <div class="brand-header">
         <span class="brand-badge"><span class="live-dot"></span>FUTURE TRACK COACHING</span>
         <h1>${escapeHtml(quiz.title)}</h1>
-        <p class="muted">${quiz.questions.length} Questions • Timer starts when you tap Start</p>
+        <p class="muted">${quiz.questions.length} Questions • Your name appears live on the Smart Board when you start</p>
       </div>
       <div class="card">
         <label><strong>Enter Your Full Name</strong></label>
         <input type="text" id="student-name-input" placeholder="e.g. Aarav Sharma" autocomplete="name" />
-        <button class="btn btn-full" onclick="beginStudentTest('${quiz.id}')">Start Quiz Now</button>
+        <button class="btn btn-full" id="start-btn" onclick="beginStudentTest('${quiz.id}')">Start Quiz Now</button>
       </div>
     </div>`;
 }
 
 let studentAnswers = {};
 let testStartTime = 0;
+let currentSubmissionId = null;
+let activeStudentQuiz = null;
 
-function beginStudentTest(quizId) {
+async function beginStudentTest(quizId) {
   const nameInput = document.getElementById("student-name-input").value.trim();
   if (!nameInput) return alert("Please enter your name first!");
 
+  const startBtn = document.getElementById("start-btn");
+  startBtn.disabled = true;
+  startBtn.innerText = "Joining Smart Board...";
+
   const quiz = allQuizzes.find(q => q.id === quizId);
+  activeStudentQuiz = quiz;
   studentAnswers = {};
   testStartTime = Date.now();
+  window.currentStudentName = nameInput;
+
+  // Build initial blank answer sheet so Smart Board immediately sees the student
+  const initialAnswers = quiz.questions.map(q => ({
+    question: q.q,
+    options: q.options,
+    selected: -1,
+    correct: q.answer,
+    isCorrect: false
+  }));
+
+  // Create 1 live row for this student in Supabase right away
+  const { data, error } = await db
+    .from("submissions")
+    .insert([{
+      quiz_id: quizId,
+      student_name: nameInput,
+      score: 0,
+      total: quiz.questions.length,
+      time_taken: 0,
+      status: "in_progress",
+      answered_count: 0,
+      answers: initialAnswers
+    }])
+    .select()
+    .single();
+
+  if (error) {
+    alert("Could not connect to Smart Board: " + error.message);
+    startBtn.disabled = false;
+    startBtn.innerText = "Start Quiz Now";
+    return;
+  }
+
+  currentSubmissionId = data.id;
 
   const app = document.getElementById("app");
   app.innerHTML = `
     <div class="container">
       <div class="brand-header">
-        <span class="brand-badge"><span class="live-dot"></span>TEST IN PROGRESS</span>
+        <span class="brand-badge"><span class="live-dot"></span>LIVE ON SMART BOARD</span>
         <h1>${escapeHtml(quiz.title)}</h1>
-        <p class="muted">Student: <strong>${escapeHtml(nameInput)}</strong></p>
+        <p class="muted">Student: <strong>${escapeHtml(nameInput)}</strong> • Answers sync live</p>
       </div>
       <div id="questions-container">
         ${quiz.questions.map((item, qIdx) => `
           <div class="card question-block">
-            <div class="question-title">Q${qIdx + 1}. ${escapeHtml(item.q)}</div>${item.options.map((opt, optIdx) => `
+            <div class="question-title">Q${qIdx + 1}. ${escapeHtml(item.q)}</div>
+            ${item.options.map((opt, optIdx) => `
               <button class="option-btn" id="opt-${qIdx}-${optIdx}" onclick="selectOption(${qIdx}, ${optIdx}, ${item.options.length})">
                 <strong>${String.fromCharCode(65 + optIdx)}.</strong> ${escapeHtml(opt)}
               </button>
@@ -161,31 +204,19 @@ function beginStudentTest(quizId) {
           </div>
         `).join("")}
       </div>
-      <button class="btn btn-success btn-full" id="submit-quiz-btn" onclick="submitStudentTest('${quiz.id}')">
-        Submit Answers to Smart Board
+      <button class="btn btn-success btn-full" id="submit-quiz-btn" onclick="submitStudentTest()">
+        Finish &amp; Lock Final Score
       </button>
     </div>`;
-
-  window.currentStudentName = nameInput;
 }
 
-function selectOption(qIdx, optIdx, totalOpts) {
-  studentAnswers[qIdx] = optIdx;
-  for (let i = 0; i < totalOpts; i++) {
-    document.getElementById(`opt-${qIdx}-${i}`).classList.remove("selected");
-  }
-  document.getElementById(`opt-${qIdx}-${optIdx}`).classList.add("selected");
-}
-
-async function submitStudentTest(quizId) {
-  const quiz = allQuizzes.find(q => q.id === quizId);
-  const studentName = window.currentStudentName || "Student";
-  const timeTaken = Math.max(1, Math.round((Date.now() - testStartTime) / 1000));
-
+function buildCurrentProgress() {
   let score = 0;
-  const detailedAnswers = quiz.questions.map((q, idx) => {
+  let answeredCount = 0;
+  const detailedAnswers = activeStudentQuiz.questions.map((q, idx) => {
     const selected = studentAnswers[idx] !== undefined ? studentAnswers[idx] : -1;
     const isCorrect = selected === q.answer;
+    if (selected >= 0) answeredCount++;
     if (isCorrect) score++;
     return {
       question: q.q,
@@ -195,34 +226,65 @@ async function submitStudentTest(quizId) {
       isCorrect
     };
   });
+  const timeTaken = Math.max(1, Math.round((Date.now() - testStartTime) / 1000));
+  return { score, answeredCount, timeTaken, detailedAnswers };
+}
+
+async function selectOption(qIdx, optIdx, totalOpts) {
+  studentAnswers[qIdx] = optIdx;
+  for (let i = 0; i < totalOpts; i++) {
+    document.getElementById(`opt-${qIdx}-${i}`).classList.remove("selected");
+  }
+  document.getElementById(`opt-${qIdx}-${optIdx}`).classList.add("selected");
+
+  // Stream live update to Smart Board on every question attempt
+  if (currentSubmissionId && activeStudentQuiz) {
+    const { score, answeredCount, timeTaken, detailedAnswers } = buildCurrentProgress();
+    await db
+      .from("submissions")
+      .update({
+        score,
+        answered_count: answeredCount,
+        time_taken: timeTaken,
+        answers: detailedAnswers
+      })
+      .eq("id", currentSubmissionId);
+  }
+}
+
+async function submitStudentTest() {
+  const studentName = window.currentStudentName || "Student";
+  const { score, answeredCount, timeTaken, detailedAnswers } = buildCurrentProgress();
 
   const btn = document.getElementById("submit-quiz-btn");
   btn.disabled = true;
-  btn.innerText = "Sending Result to Smart Board...";
+  btn.innerText = "Finalizing Result on Smart Board...";
 
-  const { error } = await db.from("submissions").insert([{
-    quiz_id: quizId,
-    student_name: studentName,
-    score,
-    total: quiz.questions.length,
-    time_taken: timeTaken,
-    answers: detailedAnswers
-  }]);
+  const { error } = await db
+    .from("submissions")
+    .update({
+      score,
+      answered_count: answeredCount,
+      time_taken: timeTaken,
+      status: "finished",
+      answers: detailedAnswers
+    })
+    .eq("id", currentSubmissionId);
 
   if (error) {
-    alert("Submission failed. Please check your internet and tap Submit again.");
+    alert("Submission failed. Please check your internet and tap Finish again.");
     btn.disabled = false;
-    btn.innerText = "Submit Answers to Smart Board";
+    btn.innerText = "Finish & Lock Final Score";
     return;
   }
 
   document.getElementById("app").innerHTML = `
     <div class="container">
       <div class="card" style="text-align:center; padding: 42px 20px;">
-        <span class="brand-badge">RESULT SENT TO SMART BOARD</span>
+        <span class="brand-badge">FINAL RESULT LOCKED</span>
         <h1 style="margin: 12px 0;">Well Done, ${escapeHtml(studentName)}!</h1>
         <p style="font-size: 1.4rem; margin-bottom: 8px; color: var(--success);">
-          Score: <strong>${score} / ${quiz.questions.length}</strong>
+          Score: <strong>${score} / ${activeStudentQuiz.questions.length}</strong>
         </p>
         <p class="muted">Total Time Taken: <strong>${formatTime(timeTaken)}</strong></p>
         <p class="muted" style="margin-top: 22px;">Look at the Classroom Smart Board for live rankings and full review!</p>
@@ -254,8 +316,8 @@ async function verifyAndRenderSmartBoard() {
     <div class="tv-container">
       <div class="tv-top">
         <div>
-          <span class="brand-badge"><span class="live-dot"></span>FUTURE TRACK COACHING • SMART BOARD</span>
-          <h1 style="font-size: 1.85rem; margin-bottom: 10px;">Live Classroom Results</h1>
+          <span class="brand-badge"><span class="live-dot"></span>FUTURE TRACK COACHING • LIVE SMART BOARD</span>
+          <h1 style="font-size: 1.85rem; margin-bottom: 10px;">Live Student Monitor &amp; Leaderboard</h1>
           <select id="tv-quiz-selector" style="max-width: 440px; margin: 0;" onchange="switchTvQuiz(this.value)">
             ${liveQuizzes.map(q => `<option value="${q.id}" ${q.id === activeQuizId ? "selected" : ""}>${escapeHtml(q.title)}</option>`).join("")}
           </select>
@@ -264,8 +326,8 @@ async function verifyAndRenderSmartBoard() {
           <div id="tv-qrcode"></div>
           <div>
             <strong style="font-size: 1.15rem; display:block; margin-bottom: 4px;">Scan QR to Join</strong>
-            <span style="font-size: 0.88rem; color: #475569; display:block;">Open phone camera</span>
-            <span style="font-size: 0.88rem; color: #475569; display:block;">& solve live test</span>
+            <span style="font-size: 0.88rem; color: #475569; display:block;">Name appears live</span>
+            <span style="font-size: 0.88rem; color: #475569; display:block;">as you solve!</span>
           </div>
         </div>
       </div>
@@ -276,6 +338,7 @@ async function verifyAndRenderSmartBoard() {
   generateTvQrCode(activeQuizId);
   await loadSubmissions(activeQuizId);
 
+  // Realtime WebSocket listener for INSERT, UPDATE (live answers), and DELETE
   db.channel("smartboard-live")
     .on("postgres_changes", { event: "*", schema: "public", table: "submissions" }, () => {
       loadSubmissions(activeQuizId);
@@ -310,6 +373,7 @@ async function loadSubmissions(quizId) {
     .select("*")
     .eq("quiz_id", quizId)
     .order("score", { ascending: false })
+    .order("answered_count", { ascending: false })
     .order("time_taken", { ascending: true });
 
   submissions = data || [];
@@ -319,23 +383,35 @@ async function loadSubmissions(quizId) {
   if (submissions.length === 0) {
     board.innerHTML = `
       <div class="card" style="text-align:center; padding: 60px 20px;">
-        <p class="muted" style="font-size: 1.25rem;">Waiting for students to scan the QR code and submit their answers...</p>
+        <p class="muted" style="font-size: 1.25rem;">Waiting for students to scan the QR code and enter their name...</p>
       </div>`;
     return;
   }
 
   board.innerHTML = submissions.map((sub, index) => {
     const rankClass = index === 0 ? "rank-1" : index === 1 ? "rank-2" : index === 2 ? "rank-3" : "";
+    const isLive = sub.status === "in_progress";
+    const statusBadge = isLive
+      ? `<span class="live-status-pill status-live"><span class="live-dot" style="background:#fbbf24;box-shadow:0 0 6px #fbbf24;"></span>SOLVING (${sub.answered_count || 0}/${sub.total})</span>`
+      : `<span class="live-status-pill status-done">✓ FINISHED</span>`;
+
+    // Mini live question boxes (Green = right, Red = wrong, Dark = pending)
+    const miniBoxes = (sub.answers || []).map((ans, qIdx) => {
+      let cls = "";
+      if (ans.selected >= 0) cls = ans.isCorrect ? "right" : "wrong";
+      return `<span class="q-box ${cls}">${qIdx + 1}</span>`;
+    }).join("");
+
     return `
       <div class="leaderboard-row" onclick="openBreakdown('${sub.id}')">
         <div class="rank-badge ${rankClass}">#${index + 1}</div>
         <div>
-          <div class="student-title">${escapeHtml(sub.student_name)}</div>
-          <div class="muted">Tap to open question-by-question sheet</div>
+          <div class="student-title">${escapeHtml(sub.student_name)} ${statusBadge}</div>
+          <div class="q-mini-grid">${miniBoxes}</div>
         </div>
         <div class="stat-pill" style="color: var(--success);">${sub.score} / ${sub.total} Correct</div>
-        <div class="stat-pill hide-mobile">⏱ ${formatTime(sub.time_taken)}</div>
-        <div class="hide-mobile"><button class="btn btn-outline btn-sm">Open Result</button></div>
+        <div class="stat-pill hide-mobile">${isLive ? "In Progress" : "⏱ " + formatTime(sub.time_taken)}</div>
+        <div class="hide-mobile"><button class="btn btn-outline btn-sm">Open Sheet</button></div>
       </div>`;
   }).join("");
 }
@@ -344,20 +420,26 @@ function openBreakdown(subId) {
   const sub = submissions.find(s => s.id === subId);
   if (!sub) return;
 
+  const isLive = sub.status === "in_progress";
   document.getElementById("modal-student-name").innerText = sub.student_name;
-  document.getElementById("modal-student-meta").innerText =
-    `Final Score: ${sub.score}/${sub.total} • Overall Time Taken: ${formatTime(sub.time_taken)}`;
+  document.getElementById("modal-student-meta").innerText = isLive
+    ? `Live Progress: ${sub.score}/${sub.total} Correct • Attempted ${sub.answered_count || 0}/${sub.total}`
+    : `Final Score: ${sub.score}/${sub.total} • Overall Time Taken: ${formatTime(sub.time_taken)}`;
 
   const list = document.getElementById("modal-questions-list");
   list.innerHTML = sub.answers.map((ans, idx) => {
-    const pickedText = ans.selected >= 0 ? ans.options[ans.selected] : "Not Answered";
+    const isUnanswered = ans.selected < 0;
+    const pickedText = isUnanswered ? "Not Attempted Yet" : ans.options[ans.selected];
     const correctText = ans.options[ans.correct];
+    const cardClass = isUnanswered ? "" : (ans.isCorrect ? "correct" : "wrong");
+    const colorStyle = isUnanswered ? "var(--muted)" : (ans.isCorrect ? "var(--success)" : "var(--danger)");
+
     return `
-      <div class="review-item ${ans.isCorrect ? "correct" : "wrong"}">
+      <div class="review-item ${cardClass}">
         <div style="font-weight: 600; margin-bottom: 6px;">Q${idx + 1}. ${escapeHtml(ans.question)}</div>
         <div style="font-size: 0.94rem;">
-          Student Answer: <strong style="color:${ans.isCorrect ? "var(--success)" : "var(--danger)"}">${escapeHtml(pickedText)}</strong>
-          ${!ans.isCorrect ? `<br/>Correct Answer: <strong style="color:var(--success)">${escapeHtml(correctText)}</strong>` : ""}
+          Student Answer: <strong style="color:${colorStyle}">${escapeHtml(pickedText)}</strong>
+          ${!isUnanswered && !ans.isCorrect ? `<br/>Correct Answer: <strong style="color:var(--success)">${escapeHtml(correctText)}</strong>` : ""}
         </div>
       </div>`;
   }).join("");
