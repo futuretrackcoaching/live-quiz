@@ -43,7 +43,6 @@ async function getPublicIp() {
 // 2. INITIALIZATION
 // ==========================================
 async function init() {
-  // Always fetch fresh settings from Supabase in Admin mode so password changes take effect immediately
   if (appSettings && allQuizzes.length > 0 && mode !== "admin") {
     const liveCached = allQuizzes.filter(q => q.is_active);
     activeQuizId = quizParam || (liveCached[0] ? liveCached[0].id : null);
@@ -98,8 +97,8 @@ function routeApp() {
 // ==========================================
 // 3. STUDENT VIEW (SHUFFLED OPTIONS, 1-ATTEMPT LOCK, ANTI-CHEAT)
 // ==========================================
-let studentAnswers = {}; // Maps qIdx -> originalOptionIndex
-let shuffledOrderMap = {}; // Maps qIdx -> array of original option indices [2, 0, 3, 1]
+let studentAnswers = {};     // Maps qIdx -> originalOptionIndex
+let shuffledOrderMap = {};   // Maps qIdx -> array of original option indices [2, 0, 3, 1]
 let testStartTime = 0;
 let currentSubmissionId = null;
 let activeStudentQuiz = null;
@@ -337,7 +336,7 @@ async function beginStudentTest(quizId) {
   renderActiveQuestionsScreen();
 }
 
-function saveSessionToStorage(isFinished, finalScore) {
+function saveSessionToStorage(isFinished, finalScore, finalTime) {
   if (!activeStudentQuiz) return;
   localStorage.setItem("ftc_session_" + activeStudentQuiz.id, JSON.stringify({
     submissionId: currentSubmissionId,
@@ -346,7 +345,8 @@ function saveSessionToStorage(isFinished, finalScore) {
     shuffledOrderMap,
     startTime: testStartTime,
     finished: isFinished,
-    finalScore
+    finalScore,
+    timeTaken: finalTime
   }));
 }
 
@@ -491,7 +491,7 @@ async function submitStudentTest() {
     return;
   }
 
-  saveSessionToStorage(true, score);
+  saveSessionToStorage(true, score, timeTaken);
   currentSubmissionId = null;
 
   document.getElementById("app").innerHTML = `
@@ -534,19 +534,22 @@ async function verifyAndRenderSmartBoard() {
   app.innerHTML = `
     <div class="tv-container">
       <div class="tv-top">
-        <div>
+        <div style="flex:1;">
           <span class="brand-badge"><span class="live-dot"></span>FUTURE TRACK COACHING • LIVE SMART BOARD</span>
-          <h1 style="font-size: 1.85rem; margin-bottom: 10px;">Live Student Monitor &amp; Leaderboard</h1>
-          <select id="tv-quiz-selector" style="max-width: 440px; margin: 0;" onchange="switchTvQuiz(this.value)">
-            ${liveQuizzes.map(q => `<option value="${q.id}" ${q.id === activeQuizId ? "selected" : ""}>${escapeHtml(q.title)}</option>`).join("")}
-          </select>
+          <h1 style="font-size: 1.7rem; margin-bottom: 4px;">Live Student Monitor &amp; Leaderboard</h1>
+          <div class="tv-controls">
+            <select id="tv-quiz-selector" style="max-width: 400px; margin: 0;" onchange="switchTvQuiz(this.value)">
+              ${liveQuizzes.map(q => `<option value="${q.id}" ${q.id === activeQuizId ? "selected" : ""}>${escapeHtml(q.title)}</option>`).join("")}
+            </select>
+            <button class="btn btn-success" onclick="openQuizAnalytics(activeQuizId)">📊 Quiz Analytics</button>
+          </div>
         </div>
         <div class="tv-qr-box">
           <div id="tv-qrcode"></div>
           <div>
-            <strong style="font-size: 1.15rem; display:block; margin-bottom: 4px;">Scan QR to Join</strong>
-            <span style="font-size: 0.88rem; color: #475569; display:block;">1 attempt per device</span>
-            <span style="font-size: 0.88rem; color: #475569; display:block;">Live progress &amp; alerts</span>
+            <strong style="font-size: 1.1rem; display:block; margin-bottom: 3px;">Scan QR to Join</strong>
+            <span style="font-size: 0.85rem; color: #475569; display:block;">1 attempt per device</span>
+            <span style="font-size: 0.85rem; color: #475569; display:block;">Live progress &amp; alerts</span>
           </div>
         </div>
       </div>
@@ -612,7 +615,7 @@ async function loadSubmissions(quizId) {
   if (submissions.length === 0) {
     board.innerHTML = `
       <div class="card" style="text-align:center; padding: 60px 20px;">
-        <p class="muted" style="font-size: 1.25rem;">Waiting for students to scan the QR code and enter their name...</p>
+        <p class="muted" style="font-size: 1.2rem;">Waiting for students to scan the QR code and enter their name...</p>
       </div>`;
     return;
   }
@@ -626,9 +629,11 @@ async function loadSubmissions(quizId) {
 
   board.innerHTML = submissions.map((sub, index) => {
     const rankClass = index === 0 ? "rank-1" : index === 1 ? "rank-2" : index === 2 ? "rank-3" : "";
-    const isLive = sub.status === "in_progress";
+    const attempted = (sub.answers || []).filter(a => a.selected >= 0).length;
+    const isLive = sub.status === "in_progress" && attempted < sub.total;
+
     const statusBadge = isLive
-      ? `<span class="live-status-pill status-live"><span class="live-dot" style="background:#fbbf24;box-shadow:0 0 6px #fbbf24;"></span>SOLVING (${sub.answered_count || 0}/${sub.total})</span>`
+      ? `<span class="live-status-pill status-live">● SOLVING (${attempted}/${sub.total})</span>`
       : `<span class="live-status-pill status-done">✓ FINISHED</span>`;
 
     const cheatBadge = (sub.tab_switches || 0) > 0
@@ -650,12 +655,17 @@ async function loadSubmissions(quizId) {
       <div class="leaderboard-row" onclick="openBreakdown('${sub.id}')">
         <div class="rank-badge ${rankClass}">#${index + 1}</div>
         <div>
-          <div class="student-title">${escapeHtml(sub.student_name)} ${statusBadge} ${cheatBadge} ${ipBadge}</div>
+          <div class="student-header-line">
+            <span class="student-title">${escapeHtml(sub.student_name)}</span>
+            ${statusBadge} ${cheatBadge} ${ipBadge}
+          </div>
           <div class="q-mini-grid">${miniBoxes}</div>
         </div>
-        <div class="stat-pill" style="color: var(--success);">${sub.score} / ${sub.total} Correct</div>
-        <div class="stat-pill hide-mobile">${isLive ? "In Progress" : "⏱ " + formatTime(sub.time_taken)}</div>
-        <div class="hide-mobile"><button class="btn btn-outline btn-sm">Open Sheet</button></div>
+        <div class="row-right-stats">
+          <div class="score-pill">${sub.score} / ${sub.total} Correct</div>
+          <div class="time-pill">${isLive ? "In Progress" : "⏱ " + formatTime(sub.time_taken)}</div>
+          <button class="btn btn-outline btn-sm hide-mobile">Open Sheet</button>
+        </div>
       </div>`;
   }).join("");
 }
@@ -693,6 +703,7 @@ function openBreakdown(subId) {
 function closeModal() {
   document.getElementById("breakdown-modal").classList.add("hidden");
 }
+
 // ==========================================
 // 5. HIDDEN TEACHER ADMIN PANEL (?mode=admin)
 // ==========================================
@@ -895,6 +906,7 @@ async function openQuizAnalytics(quizId) {
   });
 
   const hardestQuestions = [...questionStats].sort((a, b) => a.accuracy - b.accuracy);
+  const isAdminView = mode === "admin";
 
   document.getElementById("analytics-body").innerHTML = `
     <div class="stats-grid-4">
@@ -959,7 +971,7 @@ async function openQuizAnalytics(quizId) {
     </div>
 
     <div class="analytics-section">
-      <h4>Manage Individual Student Entries (Delete Wrong/Fake Entries)</h4>
+      <h4>Student Entries (${rows.length})</h4>
       ${rows.map(sub => `
         <div class="quiz-item" style="padding:10px 0; border-bottom:1px solid var(--border); flex-wrap:wrap;">
           <div>
@@ -969,9 +981,10 @@ async function openQuizAnalytics(quizId) {
               IP: ${escapeHtml(sub.student_ip || "Unknown")} • Screen Exits: ${sub.tab_switches || 0} • Status: ${sub.status}
             </div>
           </div>
-          <button class="btn btn-sm btn-danger" onclick="deleteSingleStudent('${sub.id}', '${escapeHtml(sub.student_name).replace(/'/g, "\\'")}')">
-            🗑️ Delete Entry
-          </button>
+          ${isAdminView ? `
+            <button class="btn btn-sm btn-danger" onclick="deleteSingleStudent('${sub.id}', '${escapeHtml(sub.student_name).replace(/'/g, "\\'")}')">
+              🗑️ Delete Entry
+            </button>` : ""}
         </div>
       `).join("")}
     </div>
