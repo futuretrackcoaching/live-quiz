@@ -6,64 +6,116 @@ const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBh
 
 const db = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
-// URL Routing Parameters
 const params = new URLSearchParams(window.location.search);
 const mode = params.get("mode");      // 'tv' | 'admin' | null (student)
 const tvKeyParam = params.get("key"); // Secret key for Smart Board
 const quizParam = params.get("quiz"); // Direct quiz ID from QR scan
 
-let appSettings = null;
-let allQuizzes = [];
+let appSettings = JSON.parse(localStorage.getItem("ftc_settings") || "null");
+let allQuizzes = JSON.parse(localStorage.getItem("ftc_quizzes") || "[]");
 let activeQuizId = null;
 let submissions = [];
 
-// ==========================================
-// 2. INITIALIZE APP
-// ==========================================
-async function init() {
+// Generate or retrieve persistent Device ID for 1-attempt enforcement
+function getDeviceId() {
+  let id = localStorage.getItem("ftc_device_id");
+  if (!id) {
+    id = "dev_" + Math.random().toString(36).substring(2, 12) + "_" + Date.now();
+    localStorage.setItem("ftc_device_id", id);
+  }
+  return id;
+}
+
+// Fetch student's public IPv4 address silently
+async function getPublicIp() {
   try {
-    const { data: settingsData, error: settingsErr } = await db
-      .from("settings")
-      .select("*")
-      .eq("id", 1)
-      .single();
-
-    if (settingsErr) throw settingsErr;
-    appSettings = settingsData;
-
-    const { data: quizzesData, error: quizzesErr } = await db
-      .from("quizzes")
-      .select("*")
-      .order("created_at", { ascending: false });
-
-    if (quizzesErr) throw quizzesErr;
-    allQuizzes = quizzesData || [];
-
-    const liveQuizzes = allQuizzes.filter(q => q.is_active);
-    activeQuizId = quizParam || (liveQuizzes[0] ? liveQuizzes[0].id : null);
-
-    if (mode === "admin") {
-      renderAdminLogin();
-    } else if (mode === "tv") {
-      verifyAndRenderSmartBoard();
-    } else {
-      renderStudentPortal();
-    }
-  } catch (err) {
-    document.getElementById("app").innerHTML = `
-      <div class="container" style="margin-top:60px;">
-        <div class="card" style="border-color: var(--danger);">
-          <h3 style="color: var(--danger); margin-bottom:8px;">Database Connection Error</h3>
-          <p class="muted">Make sure you ran the SQL setup script in Supabase SQL Editor and have an active internet connection.</p>
-          <p class="muted" style="margin-top:8px; font-size:0.8rem;">Details: ${err.message}</p>
-        </div>
-      </div>`;
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 3000);
+    const res = await fetch("https://api.ipify.org?format=json", { signal: controller.signal });
+    const data = await res.json();
+    return data.ip || "Unknown";
+  } catch (e) {
+    return "Unknown";
   }
 }
 
 // ==========================================
-// 3. STUDENT VIEW (MOBILE / QR CODE ONLY)
+// 2. INITIALIZATION
 // ==========================================
+async function init() {
+  // Always fetch fresh settings from Supabase in Admin mode so password changes take effect immediately
+  if (appSettings && allQuizzes.length > 0 && mode !== "admin") {
+    const liveCached = allQuizzes.filter(q => q.is_active);
+    activeQuizId = quizParam || (liveCached[0] ? liveCached[0].id : null);
+    routeApp();
+  }
+
+  try {
+    const [settingsRes, quizzesRes] = await Promise.all([
+      db.from("settings").select("*").eq("id", 1).single(),
+      db.from("quizzes").select("*").order("created_at", { ascending: false })
+    ]);
+
+    if (settingsRes.error) throw settingsRes.error;
+    if (quizzesRes.error) throw quizzesRes.error;
+
+    const firstRender = !appSettings || allQuizzes.length === 0 || mode === "admin";
+    appSettings = settingsRes.data;
+    allQuizzes = quizzesRes.data || [];
+
+    localStorage.setItem("ftc_settings", JSON.stringify(appSettings));
+    localStorage.setItem("ftc_quizzes", JSON.stringify(allQuizzes));
+
+    const liveQuizzes = allQuizzes.filter(q => q.is_active);
+    activeQuizId = quizParam || (liveQuizzes[0] ? liveQuizzes[0].id : null);
+
+    if (firstRender) {
+      routeApp();
+    }
+  } catch (err) {
+    if (!appSettings) {
+      document.getElementById("app").innerHTML = `
+        <div class="container" style="margin-top:60px;">
+          <div class="card" style="border-color: var(--danger);">
+            <h3 style="color: var(--danger); margin-bottom:8px;">Database Connection Error</h3>
+            <p class="muted">${err.message}</p>
+          </div>
+        </div>`;
+    }
+  }
+}
+
+function routeApp() {
+  if (mode === "admin") {
+    renderAdminLogin();
+  } else if (mode === "tv") {
+    verifyAndRenderSmartBoard();
+  } else {
+    renderStudentPortal();
+  }
+}
+
+// ==========================================
+// 3. STUDENT VIEW (SHUFFLED OPTIONS, 1-ATTEMPT LOCK, ANTI-CHEAT)
+// ==========================================
+let studentAnswers = {}; // Maps qIdx -> originalOptionIndex
+let shuffledOrderMap = {}; // Maps qIdx -> array of original option indices [2, 0, 3, 1]
+let testStartTime = 0;
+let currentSubmissionId = null;
+let activeStudentQuiz = null;
+let tabSwitchCount = 0;
+let antiCheatAttached = false;
+let currentStudentIp = "Unknown";
+
+function shuffleArray(arr) {
+  const copy = [...arr];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
 function renderStudentPortal() {
   const app = document.getElementById("app");
   const liveQuizzes = allQuizzes.filter(q => q.is_active);
@@ -83,7 +135,7 @@ function renderStudentPortal() {
         </div>`;
       return;
     }
-    renderStudentNameEntry(targetQuiz);
+    checkAttemptAndEnter(targetQuiz);
     return;
   }
 
@@ -111,7 +163,80 @@ function renderStudentPortal() {
 
 function startQuizById(id) {
   const quiz = allQuizzes.find(q => q.id === id);
-  if (quiz) renderStudentNameEntry(quiz);
+  if (quiz) checkAttemptAndEnter(quiz);
+}
+
+async function checkAttemptAndEnter(quiz) {
+  const deviceId = getDeviceId();
+  const localSession = JSON.parse(localStorage.getItem("ftc_session_" + quiz.id) || "null");
+
+  if (localSession && localSession.finished) {
+    renderAttemptBlockedScreen(quiz, localSession.studentName, localSession.finalScore, localSession.timeTaken);
+    return;
+  }
+
+  if (localSession && localSession.submissionId && !localSession.finished) {
+    const { data: existingRow } = await db
+      .from("submissions")
+      .select("*")
+      .eq("id", localSession.submissionId)
+      .maybeSingle();
+
+    if (existingRow) {
+      if (existingRow.status === "finished") {
+        localSession.finished = true;
+        localSession.finalScore = existingRow.score;
+        localSession.timeTaken = existingRow.time_taken;
+        localStorage.setItem("ftc_session_" + quiz.id, JSON.stringify(localSession));
+        renderAttemptBlockedScreen(quiz, existingRow.student_name, existingRow.score, existingRow.time_taken);
+        return;
+      }
+
+      activeStudentQuiz = quiz;
+      studentAnswers = localSession.answers || {};
+      shuffledOrderMap = localSession.shuffledOrderMap || buildShuffledMap(quiz);
+      testStartTime = localSession.startTime || Date.now();
+      currentSubmissionId = existingRow.id;
+      tabSwitchCount = existingRow.tab_switches || 0;
+      currentStudentIp = existingRow.student_ip || "Unknown";
+      window.currentStudentName = existingRow.student_name;
+      renderActiveQuestionsScreen();
+      return;
+    } else {
+      localStorage.removeItem("ftc_session_" + quiz.id);
+    }
+  }
+
+  const { data: prevDeviceAttempt } = await db
+    .from("submissions")
+    .select("*")
+    .eq("quiz_id", quiz.id)
+    .eq("device_id", deviceId)
+    .maybeSingle();
+
+  if (prevDeviceAttempt) {
+    renderAttemptBlockedScreen(quiz, prevDeviceAttempt.student_name, prevDeviceAttempt.score, prevDeviceAttempt.time_taken);
+    return;
+  }
+
+  renderStudentNameEntry(quiz);
+}
+
+function renderAttemptBlockedScreen(quiz, studentName, score, timeTaken) {
+  document.getElementById("app").innerHTML = `
+    <div class="container" style="margin-top: 40px;">
+      <div class="card" style="text-align:center; border-color: var(--danger); padding: 36px 20px;">
+        <span class="brand-badge" style="color: var(--danger); border-color: var(--danger);">SECOND ATTEMPT BLOCKED</span>
+        <h2 style="margin: 10px 0;">Attempt Already Recorded</h2>
+        <p class="muted" style="margin-bottom: 14px;">Only <strong>1 attempt per student/device</strong> is allowed for <strong>${escapeHtml(quiz.title)}</strong>.</p>
+        <div class="review-item" style="text-align:left; max-width: 360px; margin: 0 auto;">
+          <div>Student: <strong>${escapeHtml(studentName || "Recorded")}</strong></div>
+          ${score !== undefined ? `<div>Recorded Score: <strong style="color:var(--success);">${score} / ${quiz.questions.length}</strong></div>` : ""}
+          ${timeTaken ? `<div>Time Taken: <strong>${formatTime(timeTaken)}</strong></div>` : ""}
+        </div>
+        <p class="muted" style="margin-top: 16px; font-size: 0.85rem;">If you entered the wrong name by mistake, ask Admin to remove your entry first.</p>
+      </div>
+    </div>`;
 }
 
 function renderStudentNameEntry(quiz) {
@@ -121,71 +246,186 @@ function renderStudentNameEntry(quiz) {
       <div class="brand-header">
         <span class="brand-badge"><span class="live-dot"></span>FUTURE TRACK COACHING</span>
         <h1>${escapeHtml(quiz.title)}</h1>
-        <p class="muted">${quiz.questions.length} Questions • Timer starts when you tap Start</p>
+        <p class="muted">${quiz.questions.length} Questions • 1 Attempt Only • Live Anti-Cheat Active</p>
       </div>
       <div class="card">
         <label><strong>Enter Your Full Name</strong></label>
         <input type="text" id="student-name-input" placeholder="e.g. Aarav Sharma" autocomplete="name" />
-        <button class="btn btn-full" onclick="beginStudentTest('${quiz.id}')">Start Quiz Now</button>
+        <p class="muted" style="font-size: 0.84rem; margin-bottom: 14px;">
+          ⚠️ Do not switch tabs, minimize browser, or open AI apps during the quiz—screen exits are reported live to the Smart Board.
+        </p>
+        <button class="btn btn-full" id="start-btn" onclick="beginStudentTest('${quiz.id}')">Start Quiz Now</button>
       </div>
     </div>`;
 }
 
-let studentAnswers = {};
-let testStartTime = 0;
+function buildShuffledMap(quiz) {
+  const map = {};
+  quiz.questions.forEach((item, qIdx) => {
+    const indices = item.options.map((_, i) => i);
+    map[qIdx] = shuffleArray(indices);
+  });
+  return map;
+}
 
-function beginStudentTest(quizId) {
+async function beginStudentTest(quizId) {
   const nameInput = document.getElementById("student-name-input").value.trim();
   if (!nameInput) return alert("Please enter your name first!");
 
-  const quiz = allQuizzes.find(q => q.id === quizId);
-  studentAnswers = {};
-  testStartTime = Date.now();
+  const startBtn = document.getElementById("start-btn");
+  startBtn.disabled = true;
+  startBtn.innerText = "Verifying Device & Joining...";
 
+  const quiz = allQuizzes.find(q => q.id === quizId);
+  const deviceId = getDeviceId();
+  currentStudentIp = await getPublicIp();
+
+  const { data: existing } = await db
+    .from("submissions")
+    .select("*")
+    .eq("quiz_id", quizId)
+    .eq("device_id", deviceId)
+    .maybeSingle();
+
+  if (existing) {
+    renderAttemptBlockedScreen(quiz, existing.student_name, existing.score, existing.time_taken);
+    return;
+  }
+
+  activeStudentQuiz = quiz;
+  studentAnswers = {};
+  shuffledOrderMap = buildShuffledMap(quiz);
+  testStartTime = Date.now();
+  tabSwitchCount = 0;
+  window.currentStudentName = nameInput;
+
+  const initialAnswers = quiz.questions.map(q => ({
+    question: q.q,
+    options: q.options,
+    selected: -1,
+    correct: q.answer,
+    isCorrect: false
+  }));
+
+  const { data, error } = await db
+    .from("submissions")
+    .insert([{
+      quiz_id: quizId,
+      student_name: nameInput,
+      score: 0,
+      total: quiz.questions.length,
+      time_taken: 0,
+      status: "in_progress",
+      answered_count: 0,
+      student_ip: currentStudentIp,
+      device_id: deviceId,
+      tab_switches: 0,
+      answers: initialAnswers
+    }])
+    .select()
+    .single();
+
+  if (error) {
+    alert("Could not join quiz: " + error.message);
+    startBtn.disabled = false;
+    startBtn.innerText = "Start Quiz Now";
+    return;
+  }
+
+  currentSubmissionId = data.id;
+  saveSessionToStorage(false);
+  renderActiveQuestionsScreen();
+}
+
+function saveSessionToStorage(isFinished, finalScore) {
+  if (!activeStudentQuiz) return;
+  localStorage.setItem("ftc_session_" + activeStudentQuiz.id, JSON.stringify({
+    submissionId: currentSubmissionId,
+    studentName: window.currentStudentName,
+    answers: studentAnswers,
+    shuffledOrderMap,
+    startTime: testStartTime,
+    finished: isFinished,
+    finalScore
+  }));
+}
+
+function attachAntiCheatListeners() {
+  if (antiCheatAttached) return;
+  antiCheatAttached = true;
+
+  document.addEventListener("copy", e => {
+    if (currentSubmissionId) e.preventDefault();
+  });
+  document.addEventListener("contextmenu", e => {
+    if (currentSubmissionId) e.preventDefault();
+  });
+
+  document.addEventListener("visibilitychange", async () => {
+    if (document.hidden && currentSubmissionId && activeStudentQuiz) {
+      tabSwitchCount++;
+      await db
+        .from("submissions")
+        .update({ tab_switches: tabSwitchCount })
+        .eq("id", currentSubmissionId);
+    } else if (!document.hidden && currentSubmissionId && tabSwitchCount > 0) {
+      const banner = document.getElementById("cheat-warning-banner");
+      if (banner) {
+        banner.style.display = "block";
+        banner.innerText = `⚠️ Screen exit detected (${tabSwitchCount}x)! Reported live to Smart Board.`;
+      }
+    }
+  });
+}
+
+function renderActiveQuestionsScreen() {
+  attachAntiCheatListeners();
+  const quiz = activeStudentQuiz;
+  const nameInput = window.currentStudentName;
   const app = document.getElementById("app");
+
+  const watermarkText = Array(18).fill(`${escapeHtml(nameInput)} • ${escapeHtml(currentStudentIp)}`).join("   ");
+
   app.innerHTML = `
-    <div class="container">
+    <div class="watermark-overlay">${watermarkText}</div>
+    <div class="container no-copy">
       <div class="brand-header">
-        <span class="brand-badge"><span class="live-dot"></span>TEST IN PROGRESS</span>
+        <span class="brand-badge"><span class="live-dot"></span>LIVE ON SMART BOARD</span>
         <h1>${escapeHtml(quiz.title)}</h1>
-        <p class="muted">Student: <strong>${escapeHtml(nameInput)}</strong></p>
+        <p class="muted">Student: <strong>${escapeHtml(nameInput)}</strong> • Options Shuffled</p>
+      </div>
+      <div id="cheat-warning-banner" class="card" style="display:${tabSwitchCount > 0 ? "block" : "none"}; border-color: var(--danger); color: #fca5a5; text-align:center; font-weight:700;">
+        ⚠️ Screen exit detected (${tabSwitchCount}x)! Reported live to Smart Board.
       </div>
       <div id="questions-container">
-        ${quiz.questions.map((item, qIdx) => `
-          <div class="card question-block">
-            <div class="question-title">Q${qIdx + 1}. ${escapeHtml(item.q)}</div>${item.options.map((opt, optIdx) => `
-              <button class="option-btn" id="opt-${qIdx}-${optIdx}" onclick="selectOption(${qIdx}, ${optIdx}, ${item.options.length})">
-                <strong>${String.fromCharCode(65 + optIdx)}.</strong> ${escapeHtml(opt)}
-              </button>
-            `).join("")}
-          </div>
-        `).join("")}
+        ${quiz.questions.map((item, qIdx) => {
+          const order = shuffledOrderMap[qIdx] || item.options.map((_, i) => i);
+          return `
+            <div class="card question-block">
+              <div class="question-title">Q${qIdx + 1}. ${escapeHtml(item.q)}</div>
+              ${order.map((origOptIdx, displayPos) => `
+                <button class="option-btn ${studentAnswers[qIdx] === origOptIdx ? "selected" : ""}"
+                        id="opt-${qIdx}-${origOptIdx}"
+                        onclick="selectOption(${qIdx}, ${origOptIdx})">
+                  <strong>${String.fromCharCode(65 + displayPos)}.</strong> ${escapeHtml(item.options[origOptIdx])}
+                </button>
+              `).join("")}
+            </div>`;
+        }).join("")}
       </div>
-      <button class="btn btn-success btn-full" id="submit-quiz-btn" onclick="submitStudentTest('${quiz.id}')">
-        Submit Answers to Smart Board
+      <button class="btn btn-success btn-full" id="submit-quiz-btn" onclick="submitStudentTest()">
+        Finish &amp; Lock Final Score
       </button>
     </div>`;
-
-  window.currentStudentName = nameInput;
 }
 
-function selectOption(qIdx, optIdx, totalOpts) {
-  studentAnswers[qIdx] = optIdx;
-  for (let i = 0; i < totalOpts; i++) {
-    document.getElementById(`opt-${qIdx}-${i}`).classList.remove("selected");
-  }
-  document.getElementById(`opt-${qIdx}-${optIdx}`).classList.add("selected");
-}
-
-async function submitStudentTest(quizId) {
-  const quiz = allQuizzes.find(q => q.id === quizId);
-  const studentName = window.currentStudentName || "Student";
-  const timeTaken = Math.max(1, Math.round((Date.now() - testStartTime) / 1000));
-
+function buildCurrentProgress() {
   let score = 0;
-  const detailedAnswers = quiz.questions.map((q, idx) => {
+  let answeredCount = 0;
+  const detailedAnswers = activeStudentQuiz.questions.map((q, idx) => {
     const selected = studentAnswers[idx] !== undefined ? studentAnswers[idx] : -1;
     const isCorrect = selected === q.answer;
+    if (selected >= 0) answeredCount++;
     if (isCorrect) score++;
     return {
       question: q.q,
@@ -195,34 +435,72 @@ async function submitStudentTest(quizId) {
       isCorrect
     };
   });
+  const timeTaken = Math.max(1, Math.round((Date.now() - testStartTime) / 1000));
+  return { score, answeredCount, timeTaken, detailedAnswers };
+}
+
+async function selectOption(qIdx, origOptIdx) {
+  studentAnswers[qIdx] = origOptIdx;
+  saveSessionToStorage(false);
+
+  const totalOpts = activeStudentQuiz.questions[qIdx].options.length;
+  for (let i = 0; i < totalOpts; i++) {
+    const el = document.getElementById(`opt-${qIdx}-${i}`);
+    if (el) el.classList.remove("selected");
+  }
+  const activeEl = document.getElementById(`opt-${qIdx}-${origOptIdx}`);
+  if (activeEl) activeEl.classList.add("selected");
+
+  if (currentSubmissionId && activeStudentQuiz) {
+    const { score, answeredCount, timeTaken, detailedAnswers } = buildCurrentProgress();
+    await db
+      .from("submissions")
+      .update({
+        score,
+        answered_count: answeredCount,
+        time_taken: timeTaken,
+        answers: detailedAnswers
+      })
+      .eq("id", currentSubmissionId);
+  }
+}
+
+async function submitStudentTest() {
+  const studentName = window.currentStudentName || "Student";
+  const { score, answeredCount, timeTaken, detailedAnswers } = buildCurrentProgress();
 
   const btn = document.getElementById("submit-quiz-btn");
   btn.disabled = true;
-  btn.innerText = "Sending Result to Smart Board...";
+  btn.innerText = "Finalizing Result on Smart Board...";
 
-  const { error } = await db.from("submissions").insert([{
-    quiz_id: quizId,
-    student_name: studentName,
-    score,
-    total: quiz.questions.length,
-    time_taken: timeTaken,
-    answers: detailedAnswers
-  }]);
+  const { error } = await db
+    .from("submissions")
+    .update({
+      score,
+      answered_count: answeredCount,
+      time_taken: timeTaken,
+      status: "finished",
+      answers: detailedAnswers
+    })
+    .eq("id", currentSubmissionId);
 
   if (error) {
-    alert("Submission failed. Please check your internet and tap Submit again.");
+    alert("Submission failed. Please check your internet and tap Finish again.");
     btn.disabled = false;
-    btn.innerText = "Submit Answers to Smart Board";
+    btn.innerText = "Finish & Lock Final Score";
     return;
   }
+
+  saveSessionToStorage(true, score);
+  currentSubmissionId = null;
 
   document.getElementById("app").innerHTML = `
     <div class="container">
       <div class="card" style="text-align:center; padding: 42px 20px;">
-        <span class="brand-badge">RESULT SENT TO SMART BOARD</span>
+        <span class="brand-badge">FINAL RESULT LOCKED</span>
         <h1 style="margin: 12px 0;">Well Done, ${escapeHtml(studentName)}!</h1>
         <p style="font-size: 1.4rem; margin-bottom: 8px; color: var(--success);">
-          Score: <strong>${score} / ${quiz.questions.length}</strong>
+          Score: <strong>${score} / ${activeStudentQuiz.questions.length}</strong>
         </p>
         <p class="muted">Total Time Taken: <strong>${formatTime(timeTaken)}</strong></p>
         <p class="muted" style="margin-top: 22px;">Look at the Classroom Smart Board for live rankings and full review!</p>
@@ -233,6 +511,9 @@ async function submitStudentTest(quizId) {
 // ==========================================
 // 4. PRIVATE SMART BOARD / TV VIEW
 // ==========================================
+let tvPollInterval = null;
+let lastBoardHash = "";
+
 async function verifyAndRenderSmartBoard() {
   const app = document.getElementById("app");
   if (!tvKeyParam || tvKeyParam !== appSettings.tv_secret_key) {
@@ -254,8 +535,8 @@ async function verifyAndRenderSmartBoard() {
     <div class="tv-container">
       <div class="tv-top">
         <div>
-          <span class="brand-badge"><span class="live-dot"></span>FUTURE TRACK COACHING • SMART BOARD</span>
-          <h1 style="font-size: 1.85rem; margin-bottom: 10px;">Live Classroom Results</h1>
+          <span class="brand-badge"><span class="live-dot"></span>FUTURE TRACK COACHING • LIVE SMART BOARD</span>
+          <h1 style="font-size: 1.85rem; margin-bottom: 10px;">Live Student Monitor &amp; Leaderboard</h1>
           <select id="tv-quiz-selector" style="max-width: 440px; margin: 0;" onchange="switchTvQuiz(this.value)">
             ${liveQuizzes.map(q => `<option value="${q.id}" ${q.id === activeQuizId ? "selected" : ""}>${escapeHtml(q.title)}</option>`).join("")}
           </select>
@@ -264,8 +545,8 @@ async function verifyAndRenderSmartBoard() {
           <div id="tv-qrcode"></div>
           <div>
             <strong style="font-size: 1.15rem; display:block; margin-bottom: 4px;">Scan QR to Join</strong>
-            <span style="font-size: 0.88rem; color: #475569; display:block;">Open phone camera</span>
-            <span style="font-size: 0.88rem; color: #475569; display:block;">& solve live test</span>
+            <span style="font-size: 0.88rem; color: #475569; display:block;">1 attempt per device</span>
+            <span style="font-size: 0.88rem; color: #475569; display:block;">Live progress &amp; alerts</span>
           </div>
         </div>
       </div>
@@ -286,6 +567,11 @@ async function verifyAndRenderSmartBoard() {
       }
     })
     .subscribe();
+
+  if (tvPollInterval) clearInterval(tvPollInterval);
+  tvPollInterval = setInterval(() => {
+    loadSubmissions(activeQuizId);
+  }, 2500);
 }
 
 function generateTvQrCode(quizId) {
@@ -299,6 +585,7 @@ function generateTvQrCode(quizId) {
 
 async function switchTvQuiz(newQuizId) {
   activeQuizId = newQuizId;
+  lastBoardHash = "";
   generateTvQrCode(newQuizId);
   await loadSubmissions(newQuizId);
 }
@@ -310,32 +597,65 @@ async function loadSubmissions(quizId) {
     .select("*")
     .eq("quiz_id", quizId)
     .order("score", { ascending: false })
+    .order("answered_count", { ascending: false })
     .order("time_taken", { ascending: true });
 
-  submissions = data || [];
+  const freshData = data || [];
+  const newHash = JSON.stringify(freshData);
+  if (newHash === lastBoardHash) return;
+  lastBoardHash = newHash;
+  submissions = freshData;
+
   const board = document.getElementById("tv-leaderboard");
   if (!board) return;
 
   if (submissions.length === 0) {
     board.innerHTML = `
       <div class="card" style="text-align:center; padding: 60px 20px;">
-        <p class="muted" style="font-size: 1.25rem;">Waiting for students to scan the QR code and submit their answers...</p>
+        <p class="muted" style="font-size: 1.25rem;">Waiting for students to scan the QR code and enter their name...</p>
       </div>`;
     return;
   }
 
+  const ipCounts = {};
+  submissions.forEach(s => {
+    if (s.student_ip && s.student_ip !== "Unknown") {
+      ipCounts[s.student_ip] = (ipCounts[s.student_ip] || 0) + 1;
+    }
+  });
+
   board.innerHTML = submissions.map((sub, index) => {
     const rankClass = index === 0 ? "rank-1" : index === 1 ? "rank-2" : index === 2 ? "rank-3" : "";
+    const isLive = sub.status === "in_progress";
+    const statusBadge = isLive
+      ? `<span class="live-status-pill status-live"><span class="live-dot" style="background:#fbbf24;box-shadow:0 0 6px #fbbf24;"></span>SOLVING (${sub.answered_count || 0}/${sub.total})</span>`
+      : `<span class="live-status-pill status-done">✓ FINISHED</span>`;
+
+    const cheatBadge = (sub.tab_switches || 0) > 0
+      ? `<span class="alert-pill">⚠️ LEFT SCREEN (${sub.tab_switches}x)</span>`
+      : "";
+
+    const isSharedIp = sub.student_ip && sub.student_ip !== "Unknown" && ipCounts[sub.student_ip] > 1;
+    const ipBadge = sub.student_ip && sub.student_ip !== "Unknown"
+      ? `<span class="ip-pill" style="${isSharedIp ? "border-color:var(--warning);color:#fbbf24;" : ""}">IP: ${escapeHtml(sub.student_ip)}${isSharedIp ? " (Shared)" : ""}</span>`
+      : "";
+
+    const miniBoxes = (sub.answers || []).map((ans, qIdx) => {
+      let cls = "";
+      if (ans.selected >= 0) cls = ans.isCorrect ? "right" : "wrong";
+      return `<span class="q-box ${cls}">${qIdx + 1}</span>`;
+    }).join("");
+
     return `
       <div class="leaderboard-row" onclick="openBreakdown('${sub.id}')">
         <div class="rank-badge ${rankClass}">#${index + 1}</div>
         <div>
-          <div class="student-title">${escapeHtml(sub.student_name)}</div>
-          <div class="muted">Tap to open question-by-question sheet</div>
+          <div class="student-title">${escapeHtml(sub.student_name)} ${statusBadge} ${cheatBadge} ${ipBadge}</div>
+          <div class="q-mini-grid">${miniBoxes}</div>
         </div>
         <div class="stat-pill" style="color: var(--success);">${sub.score} / ${sub.total} Correct</div>
-        <div class="stat-pill hide-mobile">⏱ ${formatTime(sub.time_taken)}</div>
-        <div class="hide-mobile"><button class="btn btn-outline btn-sm">Open Result</button></div>
+        <div class="stat-pill hide-mobile">${isLive ? "In Progress" : "⏱ " + formatTime(sub.time_taken)}</div>
+        <div class="hide-mobile"><button class="btn btn-outline btn-sm">Open Sheet</button></div>
       </div>`;
   }).join("");
 }
@@ -344,20 +664,25 @@ function openBreakdown(subId) {
   const sub = submissions.find(s => s.id === subId);
   if (!sub) return;
 
+  const isLive = sub.status === "in_progress";
   document.getElementById("modal-student-name").innerText = sub.student_name;
   document.getElementById("modal-student-meta").innerText =
-    `Final Score: ${sub.score}/${sub.total} • Overall Time Taken: ${formatTime(sub.time_taken)}`;
+    `${isLive ? "Live Progress" : "Final Score"}: ${sub.score}/${sub.total} • Time: ${formatTime(sub.time_taken)} • IP: ${sub.student_ip || "Unknown"} • Screen Exits: ${sub.tab_switches || 0}`;
 
   const list = document.getElementById("modal-questions-list");
   list.innerHTML = sub.answers.map((ans, idx) => {
-    const pickedText = ans.selected >= 0 ? ans.options[ans.selected] : "Not Answered";
+    const isUnanswered = ans.selected < 0;
+    const pickedText = isUnanswered ? "Not Attempted Yet" : ans.options[ans.selected];
     const correctText = ans.options[ans.correct];
+    const cardClass = isUnanswered ? "" : (ans.isCorrect ? "correct" : "wrong");
+    const colorStyle = isUnanswered ? "var(--muted)" : (ans.isCorrect ? "var(--success)" : "var(--danger)");
+
     return `
-      <div class="review-item ${ans.isCorrect ? "correct" : "wrong"}">
+      <div class="review-item ${cardClass}">
         <div style="font-weight: 600; margin-bottom: 6px;">Q${idx + 1}. ${escapeHtml(ans.question)}</div>
         <div style="font-size: 0.94rem;">
-          Student Answer: <strong style="color:${ans.isCorrect ? "var(--success)" : "var(--danger)"}">${escapeHtml(pickedText)}</strong>
-          ${!ans.isCorrect ? `<br/>Correct Answer: <strong style="color:var(--success)">${escapeHtml(correctText)}</strong>` : ""}
+          Student Answer: <strong style="color:${colorStyle}">${escapeHtml(pickedText)}</strong>
+          ${!isUnanswered && !ans.isCorrect ? `<br/>Correct Answer: <strong style="color:var(--success)">${escapeHtml(correctText)}</strong>` : ""}
         </div>
       </div>`;
   }).join("");
@@ -377,7 +702,7 @@ function renderAdminLogin() {
       <div class="card">
         <span class="brand-badge">TEACHER ADMIN</span>
         <h2 style="margin-bottom: 12px;">Future Track Coaching Admin</h2>
-        <input type="password" id="admin-pin-input" placeholder="Enter Admin PIN (Default: 1234)" onkeyup="if(event.key==='Enter') checkAdminPin()" />
+        <input type="password" id="admin-pin-input" placeholder="Enter Admin Password" onkeyup="if(event.key==='Enter') checkAdminPin()" />
         <button class="btn btn-full" onclick="checkAdminPin()">Unlock Admin Dashboard</button>
       </div>
     </div>`;
@@ -385,7 +710,7 @@ function renderAdminLogin() {
 
 function checkAdminPin() {
   const pin = document.getElementById("admin-pin-input").value.trim();
-  if (pin !== appSettings.admin_pin) return alert("Wrong Admin PIN!");
+  if (pin !== appSettings.admin_pin) return alert("Incorrect Admin Password!");
   renderAdminDashboard();
 }
 
@@ -394,7 +719,7 @@ function renderAdminDashboard() {
   const tvLink = `${baseUrl}?mode=tv&key=${appSettings.tv_secret_key}`;
 
   document.getElementById("app").innerHTML = `
-    <div class="container" style="max-width: 920px;">
+    <div class="container" style="max-width: 960px;">
       <div class="brand-header">
         <span class="brand-badge">ADMIN CONTROL PANEL</span>
         <h1>Future Track Coaching Live Quizzes</h1>
@@ -411,6 +736,26 @@ function renderAdminDashboard() {
         </div>
       </div>
 
+      <!-- Manage Existing Quizzes, Analytics & Single-Student Delete -->
+      <div class="card">
+        <h3 style="margin-bottom: 14px;">Quizzes, Performance Analytics &amp; Student Manager</h3>
+        ${allQuizzes.map(q => `
+          <div class="quiz-item" style="padding: 14px 0; border-bottom: 1px solid var(--border); flex-wrap: wrap;">
+            <div>
+              <strong>${escapeHtml(q.title)}</strong>
+              <span class="brand-badge" style="margin-left:8px;">${q.is_active ? "LIVE" : "HIDDEN"}</span>
+              <div class="muted">${q.questions.length} Questions</div>
+            </div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <button class="btn btn-sm btn-success" onclick="openQuizAnalytics('${q.id}')">📊 Analytics &amp; Students</button>
+              <button class="btn btn-sm" onclick="openAdminQr('${q.id}', '${escapeHtml(q.title).replace(/'/g, "\\'")}')">Student QR</button>
+              <button class="btn btn-sm btn-outline" onclick="toggleQuizActive('${q.id}', ${!q.is_active})">${q.is_active ? "Hide" : "Make Live"}</button>
+              <button class="btn btn-sm btn-danger" onclick="clearQuizResults('${q.id}')">Clear All</button>
+            </div>
+          </div>
+        `).join("")}
+      </div>
+
       <!-- Quick Import Quiz via JSON or .json File -->
       <div class="card">
         <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
@@ -418,10 +763,8 @@ function renderAdminDashboard() {
           <button class="btn btn-sm btn-outline" onclick="fillSampleJson()">Fill Sample Format</button>
         </div>
         <p class="muted" style="margin-bottom:10px;">Upload a <strong>.json</strong> file or paste your quiz JSON below to publish instantly.</p>
-        
         <input type="file" id="json-file-input" accept=".json,application/json" onchange="handleJsonFileUpload(event)" style="margin-bottom:12px; color: var(--muted);" />
-        
-        <textarea id="json-quiz-input" rows="8" placeholder='{
+        <textarea id="json-quiz-input" rows="7" placeholder='{
   "title": "Class 12 Accountancy - Issue of Shares",
   "questions": [
     {
@@ -431,7 +774,7 @@ function renderAdminDashboard() {
     }
   ]
 }'></textarea>
-        <button class="btn btn-success btn-full" onclick="importQuizFromJson()">Import & Publish JSON Quiz</button>
+        <button class="btn btn-success btn-full" onclick="importQuizFromJson()">Import &amp; Publish JSON Quiz</button>
       </div>
 
       <!-- Create New Quiz Manually -->
@@ -441,27 +784,18 @@ function renderAdminDashboard() {
         <div id="admin-questions-builder"></div>
         <div style="display:flex; gap:10px; margin-top: 10px; flex-wrap:wrap;">
           <button class="btn btn-outline" onclick="addQuestionField()">+ Add Another Question</button>
-          <button class="btn btn-success" onclick="saveNewQuiz()">Save & Publish Quiz</button>
+          <button class="btn btn-success" onclick="saveNewQuiz()">Save &amp; Publish Quiz</button>
         </div>
       </div>
 
-      <!-- Manage Existing Quizzes -->
+      <!-- Change Admin Password -->
       <div class="card">
-        <h3 style="margin-bottom: 14px;">Manage Quizzes, Student QRs & Results</h3>
-        ${allQuizzes.map(q => `
-          <div class="quiz-item" style="padding: 14px 0; border-bottom: 1px solid var(--border); flex-wrap: wrap;">
-            <div>
-              <strong>${escapeHtml(q.title)}</strong>
-              <span class="brand-badge" style="margin-left:8px;">${q.is_active ? "LIVE" : "HIDDEN"}</span>
-              <div class="muted">${q.questions.length} Questions</div>
-            </div>
-            <div style="display:flex; gap:8px; flex-wrap:wrap;">
-              <button class="btn btn-sm" onclick="openAdminQr('${q.id}', '${escapeHtml(q.title).replace(/'/g, "\\'")}')">Student QR</button>
-              <button class="btn btn-sm btn-outline" onclick="toggleQuizActive('${q.id}', ${!q.is_active})">${q.is_active ? "Hide" : "Make Live"}</button>
-              <button class="btn btn-sm btn-danger" onclick="clearQuizResults('${q.id}')">Clear Board</button>
-            </div>
-          </div>
-        `).join("")}
+        <h3>Change Admin Password</h3>
+        <p class="muted" style="margin: 6px 0 10px;">Update the password stored in Supabase for this Admin panel.</p>
+        <div style="display:flex; gap:10px; flex-wrap:wrap;">
+          <input type="password" id="new-admin-pass" placeholder="Enter new Admin password" style="margin:0; flex:1;" />
+          <button class="btn btn-outline" onclick="updateAdminPassword()">Update Password</button>
+        </div>
       </div>
     </div>`;
 
@@ -469,8 +803,194 @@ function renderAdminDashboard() {
   addQuestionField();
 }
 
+async function updateAdminPassword() {
+  const newPass = document.getElementById("new-admin-pass").value.trim();
+  if (newPass.length < 4) return alert("Password must be at least 4 characters!");
+  const { error } = await db.from("settings").update({ admin_pin: newPass }).eq("id", 1);
+  if (error) return alert("Error updating password: " + error.message);
+  appSettings.admin_pin = newPass;
+  localStorage.setItem("ftc_settings", JSON.stringify(appSettings));
+  document.getElementById("new-admin-pass").value = "";
+  alert("Admin password updated in Supabase!");
+}
+
 // ==========================================
-// JSON FILE UPLOAD & PASTE HANDLERS
+// 6. QUIZ ANALYTICS & SINGLE STUDENT DELETE
+// ==========================================
+let currentAnalyticsQuizId = null;
+
+async function openQuizAnalytics(quizId) {
+  currentAnalyticsQuizId = quizId;
+  const quiz = allQuizzes.find(q => q.id === quizId);
+  if (!quiz) return;
+
+  document.getElementById("analytics-quiz-title").innerText = quiz.title;
+  document.getElementById("analytics-quiz-meta").innerText = "Loading student performance data...";
+  document.getElementById("analytics-body").innerHTML = `<p class="muted">Calculating batch averages and question breakdown...</p>`;
+  document.getElementById("analytics-modal").classList.remove("hidden");
+
+  const { data, error } = await db
+    .from("submissions")
+    .select("*")
+    .eq("quiz_id", quizId)
+    .order("score", { ascending: false })
+    .order("time_taken", { ascending: true });
+
+  if (error) {
+    document.getElementById("analytics-body").innerHTML = `<p style="color:var(--danger);">Error: ${error.message}</p>`;
+    return;
+  }
+
+  const rows = data || [];
+  const totalStudents = rows.length;
+  const totalQ = quiz.questions.length;
+
+  if (totalStudents === 0) {
+    document.getElementById("analytics-quiz-meta").innerText = "0 Attempts Recorded";
+    document.getElementById("analytics-body").innerHTML = `<p class="muted">No students have attempted this quiz yet.</p>`;
+    return;
+  }
+
+  const sumScores = rows.reduce((acc, r) => acc + r.score, 0);
+  const avgScore = +(sumScores / totalStudents).toFixed(2);
+  const avgPercent = Math.round((avgScore / totalQ) * 100);
+
+  const highPerformers = rows.filter(r => (r.score / totalQ) >= 0.80);
+  const aboveAvgStudents = rows.filter(r => r.score > avgScore);
+  const belowAvgStudents = rows.filter(r => r.score < avgScore);
+  const lowScorers = rows.filter(r => (r.score / totalQ) < 0.40);
+
+  document.getElementById("analytics-quiz-meta").innerText =
+    `${totalStudents} Students • Batch Average: ${avgScore} / ${totalQ} (${avgPercent}%)`;
+
+  const questionStats = quiz.questions.map((qItem, qIdx) => {
+    let correctCount = 0;
+    let attemptedCount = 0;
+    const wrongStudents = [];
+    const rightStudents = [];
+
+    rows.forEach(student => {
+      const ansObj = (student.answers || [])[qIdx];
+      if (!ansObj || ansObj.selected < 0) return;
+      attemptedCount++;
+      if (ansObj.isCorrect) {
+        correctCount++;
+        rightStudents.push(student.student_name);
+      } else {
+        wrongStudents.push(`${student.student_name} (picked "${qItem.options[ansObj.selected]}")`);
+      }
+    });
+
+    const accuracy = attemptedCount > 0 ? Math.round((correctCount / attemptedCount) * 100) : 0;
+    return {
+      qIdx,
+      question: qItem.q,
+      correctOption: qItem.options[qItem.answer],
+      correctCount,
+      attemptedCount,
+      accuracy,
+      wrongStudents,
+      rightStudents
+    };
+  });
+
+  const hardestQuestions = [...questionStats].sort((a, b) => a.accuracy - b.accuracy);
+
+  document.getElementById("analytics-body").innerHTML = `
+    <div class="stats-grid-4">
+      <div class="stat-box">
+        <strong style="color:var(--primary);">${avgScore} / ${totalQ}</strong>
+        <span class="muted">Batch Average (${avgPercent}%)</span>
+      </div>
+      <div class="stat-box">
+        <strong style="color:var(--success);">${highPerformers.length}</strong>
+        <span class="muted">Top Scorers (≥80%)</span>
+      </div>
+      <div class="stat-box">
+        <strong style="color:#60a5fa;">${aboveAvgStudents.length}</strong>
+        <span class="muted">Above Average</span>
+      </div>
+      <div class="stat-box">
+        <strong style="color:var(--danger);">${lowScorers.length}</strong>
+        <span class="muted">Low Marks (&lt;40%)</span>
+      </div>
+    </div>
+
+    <div class="analytics-section">
+      <h4>Student Performance Breakdown</h4>
+      <p style="margin-bottom:6px; font-size:0.92rem;">
+        <strong style="color:var(--success);">🌟 Good / High Marks (≥80%):</strong>
+        ${highPerformers.length ? highPerformers.map(s => `${escapeHtml(s.student_name)} (${s.score}/${totalQ})`).join(", ") : "None yet"}
+      </p>
+      <p style="margin-bottom:6px; font-size:0.92rem;">
+        <strong style="color:#60a5fa;">📈 Above Class Average (&gt;${avgScore}):</strong>
+        ${aboveAvgStudents.length ? aboveAvgStudents.map(s => `${escapeHtml(s.student_name)} (${s.score})`).join(", ") : "None"}
+      </p>
+      <p style="margin-bottom:6px; font-size:0.92rem;">
+        <strong style="color:var(--warning);">📉 Below Class Average (&lt;${avgScore}):</strong>
+        ${belowAvgStudents.length ? belowAvgStudents.map(s => `${escapeHtml(s.student_name)} (${s.score})`).join(", ") : "None"}
+      </p>
+      <p style="font-size:0.92rem;">
+        <strong style="color:var(--danger);">⚠️ Needs Extra Practice (&lt;40%):</strong>
+        ${lowScorers.length ? lowScorers.map(s => `${escapeHtml(s.student_name)} (${s.score}/${totalQ})`).join(", ") : "None"}
+      </p>
+    </div>
+
+    <div class="analytics-section">
+      <h4>Question-by-Question Analysis (Sorted from Most Missed to Easiest)</h4>
+      ${hardestQuestions.map(qs => {
+        const barColor = qs.accuracy >= 75 ? "var(--success)" : qs.accuracy >= 45 ? "var(--warning)" : "var(--danger)";
+        return `
+          <div class="review-item" style="margin-bottom:10px;">
+            <div style="display:flex; justify-content:space-between; gap:8px; font-weight:600;">
+              <span>Q${qs.qIdx + 1}. ${escapeHtml(qs.question)}</span>
+              <span style="color:${barColor}; white-space:nowrap;">${qs.accuracy}% Correct (${qs.correctCount}/${qs.attemptedCount})</span>
+            </div>
+            <div class="acc-bar-bg">
+              <div class="acc-bar-fill" style="width:${qs.accuracy}%; background:${barColor};"></div>
+            </div>
+            <div style="font-size:0.85rem; margin-top:4px;">
+              <span style="color:var(--success);">✔ Right Answer: <strong>${escapeHtml(qs.correctOption)}</strong></span><br/>
+              <span style="color:var(--danger);">✘ Got it Wrong (${qs.wrongStudents.length}):</span>
+              <span class="muted">${qs.wrongStudents.length ? escapeHtml(qs.wrongStudents.join(", ")) : "Nobody got this wrong!"}</span>
+            </div>
+          </div>`;
+      }).join("")}
+    </div>
+
+    <div class="analytics-section">
+      <h4>Manage Individual Student Entries (Delete Wrong/Fake Entries)</h4>
+      ${rows.map(sub => `
+        <div class="quiz-item" style="padding:10px 0; border-bottom:1px solid var(--border); flex-wrap:wrap;">
+          <div>
+            <strong>${escapeHtml(sub.student_name)}</strong>
+            <span class="muted"> • Score: ${sub.score}/${sub.total} • Time: ${formatTime(sub.time_taken)}</span>
+            <div class="muted" style="font-size:0.8rem;">
+              IP: ${escapeHtml(sub.student_ip || "Unknown")} • Screen Exits: ${sub.tab_switches || 0} • Status: ${sub.status}
+            </div>
+          </div>
+          <button class="btn btn-sm btn-danger" onclick="deleteSingleStudent('${sub.id}', '${escapeHtml(sub.student_name).replace(/'/g, "\\'")}')">
+            🗑️ Delete Entry
+          </button>
+        </div>
+      `).join("")}
+    </div>
+  `;
+}
+
+async function deleteSingleStudent(subId, studentName) {
+  if (!confirm(`Delete ${studentName}'s result permanently? They will also be able to re-attempt if needed.`)) return;
+  const { error } = await db.from("submissions").delete().eq("id", subId);
+  if (error) return alert("Failed to delete: " + error.message);
+  await openQuizAnalytics(currentAnalyticsQuizId);
+}
+
+function closeAnalyticsModal() {
+  document.getElementById("analytics-modal").classList.add("hidden");
+}
+
+// ==========================================
+// 7. JSON IMPORT & MANUAL BUILDER
 // ==========================================
 function handleJsonFileUpload(event) {
   const file = event.target.files[0];
@@ -551,13 +1071,11 @@ async function importQuizFromJson() {
 
   if (error) return alert("Database error: " + error.message);
 
+  localStorage.removeItem("ftc_quizzes");
   alert(`Successfully imported "${title}" (${questions.length} questions)!`);
   window.location.reload();
 }
 
-// ==========================================
-// MANUAL QUESTION BUILDER & QUIZ CONTROLS
-// ==========================================
 let builderCount = 0;
 function addQuestionField() {
   builderCount++;
@@ -609,18 +1127,21 @@ async function saveNewQuiz() {
   const { error } = await db.from("quizzes").insert([{ id: newId, title, is_active: true, questions }]);
   if (error) return alert("Error saving quiz: " + error.message);
 
+  localStorage.removeItem("ftc_quizzes");
   alert("Quiz published successfully!");
   window.location.reload();
 }
 
 async function toggleQuizActive(quizId, makeActive) {
   await db.from("quizzes").update({ is_active: makeActive }).eq("id", quizId);
+  localStorage.removeItem("ftc_quizzes");
   window.location.reload();
 }
 
 async function clearQuizResults(quizId) {
-  if (!confirm("Delete all student submissions for this quiz?")) return;
+  if (!confirm("Delete ALL student submissions for this quiz?")) return;
   await db.from("submissions").delete().eq("quiz_id", quizId);
+  localStorage.removeItem("ftc_session_" + quizId);
   alert("Smart Board cleared for this quiz!");
 }
 
@@ -635,6 +1156,7 @@ async function rotateTvSecretKey() {
   const newKey = "ftc-" + Math.random().toString(36).substring(2, 10);
   await db.from("settings").update({ tv_secret_key: newKey }).eq("id", 1);
   appSettings.tv_secret_key = newKey;
+  localStorage.setItem("ftc_settings", JSON.stringify(appSettings));
   renderAdminDashboard();
   alert("New Smart Board link generated! Any previous link is now blocked.");
 }
@@ -663,7 +1185,7 @@ function copyAdminQuizLink() {
 }
 
 // ==========================================
-// 6. HELPERS
+// 8. HELPERS
 // ==========================================
 function formatTime(sec) {
   const m = Math.floor(sec / 60);

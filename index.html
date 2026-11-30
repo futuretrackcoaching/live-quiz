@@ -4,17 +4,15 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Future Track Coaching Live Quizzes</title>
-  <link rel="stylesheet" href="style.css" />
-  <!-- Supabase JS SDK -->
+  <link rel="stylesheet" href="style.css?v=6" />
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-  <!-- QR Code Generator -->
   <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 </head>
 <body>
   <div id="app">
     <div class="loader-screen">
       <div class="spinner"></div>
-      <p>Connecting to Future Track Live Server...</p>
+      <p>Loading Future Track Live Quiz...</p>
     </div>
   </div>
 
@@ -47,6 +45,28 @@
     </div>
   </div>
 
-  <script src="app.js"></script>
+  <!-- Quiz Analytics & Student Manager Modal (Admin Panel) -->
+  <div id="analytics-modal" class="modal hidden" onclick="if(event.target===this) closeAnalyticsModal()">
+    <div class="modal-card" style="max-width: 900px;">
+      <div class="modal-header">
+        <div>
+          <span class="brand-badge">QUIZ ANALYTICS &amp; STUDENT MANAGER</span>
+          <h2 id="analytics-quiz-title">Quiz Analytics</h2>
+          <p id="analytics-quiz-meta" class="muted"></p>
+        </div>
+        <button class="btn-close" onclick="closeAnalyticsModal()">✕</button>
+      </div>
+      <div id="analytics-body"></div>
+    </div>
+  </div>
+
+  <script>
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.getRegistrations().then(regs => {
+        regs.forEach(r => r.unregister());
+      });
+    }
+  </script>
+  <script src="app.js?v=6"></script>
 </body>
 </html>
