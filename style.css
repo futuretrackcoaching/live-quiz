@@ -265,3 +265,101 @@ input:focus, select:focus { outline: none; border-color: var(--primary); }
   .leaderboard-row { grid-template-columns: 55px 1fr 110px; gap: 8px; padding: 14px 16px; }
   .hide-mobile { display: none; }
 }
+/* Anti-Cheat Copy Lock & Faint Watermark */
+.no-copy {
+  -webkit-user-select: none;
+  -moz-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.watermark-overlay {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 50;
+  opacity: 0.045;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-around;
+  align-content: space-around;
+  font-size: 0.95rem;
+  font-weight: 800;
+  transform: rotate(-18deg);
+  overflow: hidden;
+}
+
+/* Anti-Cheat & IP Badges on Smart Board */
+.alert-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.75rem;
+  font-weight: 700;
+  padding: 3px 9px;
+  border-radius: 999px;
+  margin-left: 6px;
+  background: rgba(239, 68, 68, 0.22);
+  color: #fca5a5;
+  border: 1px solid var(--danger);
+}
+
+.ip-pill {
+  display: inline-flex;
+  align-items: center;
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  margin-left: 6px;
+  background: rgba(148, 163, 184, 0.15);
+  color: var(--muted);
+  border: 1px solid var(--border);
+}
+
+/* Admin Analytics Cards & Progress Bars */
+.stats-grid-4 {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 10px;
+  margin-bottom: 18px;
+}
+.stat-box {
+  background: #090d16;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 14px;
+  text-align: center;
+}
+.stat-box strong {
+  display: block;
+  font-size: 1.4rem;
+  margin-bottom: 2px;
+}
+.analytics-section {
+  background: #090d16;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 16px;
+  margin-bottom: 14px;
+}
+.analytics-section h4 {
+  margin-bottom: 10px;
+  font-size: 1rem;
+  color: #93c5fd;
+}
+.acc-bar-bg {
+  height: 8px;
+  background: var(--border);
+  border-radius: 99px;
+  overflow: hidden;
+  margin: 6px 0;
+}
+.acc-bar-fill {
+  height: 100%;
+  border-radius: 99px;
+}
+@media (max-width: 768px) {
+  .stats-grid-4 { grid-template-columns: repeat(2, 1fr); }
+}
+
