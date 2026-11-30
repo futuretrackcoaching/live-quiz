@@ -599,11 +599,23 @@ async function loadSubmissions(quizId) {
     .from("submissions")
     .select("*")
     .eq("quiz_id", quizId)
-    .order("score", { ascending: false })
     .order("answered_count", { ascending: false })
     .order("time_taken", { ascending: true });
 
   const freshData = data || [];
+
+  // Sort finished students by highest score & fastest time, while keeping active solvers sorted by progress
+  freshData.sort((a, b) => {
+    const aDone = a.status !== "in_progress";
+    const bDone = b.status !== "in_progress";
+    if (aDone && bDone) {
+      if (b.score !== a.score) return b.score - a.score;
+      return a.time_taken - b.time_taken;
+    }
+    if (aDone !== bDone) return aDone ? -1 : 1;
+    return (b.answered_count || 0) - (a.answered_count || 0);
+  });
+
   const newHash = JSON.stringify(freshData);
   if (newHash === lastBoardHash) return;
   lastBoardHash = newHash;
@@ -621,10 +633,10 @@ async function loadSubmissions(quizId) {
   }
 
   board.innerHTML = submissions.map((sub, index) => {
-    const rankClass = index === 0 ? "rank-1" : index === 1 ? "rank-2" : index === 2 ? "rank-3" : "";
+    const isLive = sub.status === "in_progress";
+    const rankClass = !isLive && index === 0 ? "rank-1" : !isLive && index === 1 ? "rank-2" : !isLive && index === 2 ? "rank-3" : "";
     const attempted = (sub.answers || []).filter(a => a.selected >= 0).length;
     const blankCount = Math.max(0, sub.total - attempted);
-    const isLive = sub.status === "in_progress";
 
     const statusBadge = isLive
       ? `<span class="live-status-pill status-live">● ATTEMPTED ${attempted}/${sub.total}${blankCount > 0 ? ` • ${blankCount} BLANK` : ""}</span>`
@@ -634,15 +646,20 @@ async function loadSubmissions(quizId) {
       ? `<span class="alert-pill">⚠️ LEFT SCREEN (${sub.tab_switches}x)</span>`
       : "";
 
-    // Highlight attempted questions in green ONLY (do not show right/wrong on small card)
     const miniBoxes = (sub.answers || []).map((ans, qIdx) => {
       const cls = ans.selected >= 0 ? "right" : "";
       return `<span class="q-box ${cls}">${qIdx + 1}</span>`;
     }).join("");
 
+    // Hide score & rank until student completes the quiz
+    const rankDisplay = isLive ? "•" : `#${index + 1}`;
+    const scoreDisplay = isLive
+      ? `<div class="score-pill" style="color: var(--warning);">Solving...</div>`
+      : `<div class="score-pill">${sub.score} / ${sub.total} Score</div>`;
+
     return `
       <div class="leaderboard-row" onclick="openBreakdown('${sub.id}')">
-        <div class="rank-badge ${rankClass}">#${index + 1}</div>
+        <div class="rank-badge ${rankClass}">${rankDisplay}</div>
         <div>
           <div class="student-header-line">
             <span class="student-title">${escapeHtml(sub.student_name)}</span>
@@ -651,13 +668,14 @@ async function loadSubmissions(quizId) {
           <div class="q-mini-grid">${miniBoxes}</div>
         </div>
         <div class="row-right-stats">
-          <div class="score-pill">${sub.score} / ${sub.total} Score</div>
+          ${scoreDisplay}
           <div class="time-pill">${isLive ? "In Progress" : "⏱ " + formatTime(sub.time_taken)}</div>
           <button class="btn btn-outline btn-sm hide-mobile">Open Sheet</button>
         </div>
       </div>`;
   }).join("");
 }
+
 
 function openBreakdown(subId) {
   const sub = submissions.find(s => s.id === subId);
