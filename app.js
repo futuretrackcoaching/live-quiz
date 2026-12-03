@@ -230,14 +230,13 @@ function renderAttemptBlockedScreen(quiz, studentName, score, timeTaken) {
         <p class="muted" style="margin-bottom: 14px;">Only <strong>1 attempt per student/device</strong> is allowed for <strong>${escapeHtml(quiz.title)}</strong>.</p>
         <div class="review-item" style="text-align:left; max-width: 360px; margin: 0 auto;">
           <div>Student: <strong>${escapeHtml(studentName || "Recorded")}</strong></div>
-          ${score !== undefined ? `<div>Recorded Score: <strong style="color:var(--success);">${score} / ${quiz.questions.length}</strong></div>` : ""}
+          ${score !== undefined ? `<div>Recorded Score: <strong style="color:var(--success);">${score} /${quiz.questions.length}</strong></div>` : ""}
           ${timeTaken ? `<div>Time Taken: <strong>${formatTime(timeTaken)}</strong></div>` : ""}
         </div>
         <p class="muted" style="margin-top: 16px; font-size: 0.85rem;">If you entered the wrong name by mistake, ask Admin to remove your entry first.</p>
       </div>
     </div>`;
 }
-
 function renderStudentNameEntry(quiz) {
   const app = document.getElementById("app");
   app.innerHTML = `
@@ -419,9 +418,8 @@ function renderActiveQuestionsScreen() {
           const order = shuffledOrderMap[qIdx] || item.options.map((_, i) => i);
           return `
             <div class="card question-block">
-              <div class="question-title">Q${qIdx + 1}. ${escapeHtml(item.q).replace(/\n/g, "<br/>")}</div>
-              ${renderQuestionMedia(item)}
-              ${order.map((origOptIdx, displayPos) => `
+              <div class="question-title">Q${qIdx + 1}.${escapeHtml(item.q).replace(/\n/g, "<br/>")}</div>
+              ${renderQuestionMedia(item)}${order.map((origOptIdx, displayPos) => `
                 <button class="option-btn ${studentAnswers[qIdx] === origOptIdx ? "selected" : ""}"
                         id="opt-${qIdx}-${origOptIdx}"
                         onclick="selectOption(${qIdx}, ${origOptIdx})">
@@ -525,10 +523,289 @@ async function submitStudentTest() {
       </div>
     </div>`;
 }
-
 // ==========================================
 // 4. PRIVATE SMART BOARD / TV VIEW
 // ==========================================
+let tvPollInterval = null;
+let lastBoardHash = "";
+
+async function verifyAndRenderSmartBoard() {
+  const app = document.getElementById("app");
+  if (!tvKeyParam || tvKeyParam !== appSettings.tv_secret_key) {
+    app.innerHTML = `
+      <div class="container" style="margin-top: 80px;">
+        <div class="card" style="text-align:center; border-color: var(--danger);">
+          <span class="brand-badge" style="color: var(--danger); border-color: var(--danger);">ACCESS DENIED</span>
+          <h2 style="color: var(--danger); margin-bottom: 10px;">Unauthorized Smart Board Link</h2>
+          <p class="muted">This Smart Board link is invalid or has been replaced by the Admin. Request the new link from Admin.</p>
+        </div>
+      </div>`;
+    return;
+  }
+
+  const liveQuizzes = allQuizzes.filter(q => q.is_active);
+  if (!activeQuizId && liveQuizzes.length > 0) activeQuizId = liveQuizzes[0].id;
+
+  app.innerHTML = `
+    <div class="tv-container">
+      <div class="tv-top">
+        <div style="flex:1;">
+          <span class="brand-badge"><span class="live-dot"></span>FUTURE TRACK COACHING • LIVE SMART BOARD</span>
+          <h1 style="font-size: 1.7rem; margin-bottom: 4px;">Live Student Monitor &amp; Leaderboard</h1>
+          <div class="tv-controls">
+            <select id="tv-quiz-selector" style="max-width: 400px; margin: 0;" onchange="switchTvQuiz(this.value)">
+              ${liveQuizzes.map(q => `<option value="${q.id}" ${q.id === activeQuizId ? "selected" : ""}>${escapeHtml(q.title)}</option>`).join("")}
+            </select>
+            <button class="btn btn-success" onclick="openQuizAnalytics(activeQuizId)">📊 Quiz Analytics</button>
+          </div>
+        </div>
+        <div class="tv-qr-box">
+          <div id="tv-qrcode"></div>
+          <div>
+            <strong style="font-size: 1.1rem; display:block; margin-bottom: 3px;">Scan QR to Join</strong>
+            <span style="font-size: 0.85rem; color: #475569; display:block;">1 attempt per device</span>
+            <span style="font-size: 0.85rem; color: #475569; display:block;">Live progress &amp; alerts</span>
+          </div>
+        </div>
+      </div>
+
+      <div id="tv-leaderboard"></div>
+    </div>`;
+
+  generateTvQrCode(activeQuizId);
+  await loadSubmissions(activeQuizId);
+
+  db.channel("smartboard-live")
+    .on("postgres_changes", { event: "*", schema: "public", table: "submissions" }, () => {
+      loadSubmissions(activeQuizId);
+    })
+    .on("postgres_changes", { event: "UPDATE", schema: "public", table: "settings" }, (payload) => {
+      if (payload.new.tv_secret_key !== tvKeyParam) {
+        window.location.reload();
+      }
+    })
+    .subscribe();
+
+  if (tvPollInterval) clearInterval(tvPollInterval);
+  tvPollInterval = setInterval(() => {
+    loadSubmissions(activeQuizId);
+  }, 2500);
+}
+
+function generateTvQrCode(quizId) {
+  const qrContainer = document.getElementById("tv-qrcode");
+  if (!qrContainer || !quizId) return;
+  qrContainer.innerHTML = "";
+  const baseUrl = window.location.origin + window.location.pathname;
+  const studentJoinUrl = `${baseUrl}?quiz=${encodeURIComponent(quizId)}`;
+  new QRCode(qrContainer, { text: studentJoinUrl, width: 112, height: 112 });
+}
+
+async function switchTvQuiz(newQuizId) {
+  activeQuizId = newQuizId;
+  lastBoardHash = "";
+  generateTvQrCode(newQuizId);
+  await loadSubmissions(newQuizId);
+}
+
+async function loadSubmissions(quizId) {
+  if (!quizId) return;
+  const { data } = await db
+    .from("submissions")
+    .select("*")
+    .eq("quiz_id", quizId)
+    .order("answered_count", { ascending: false })
+    .order("time_taken", { ascending: true });
+
+  const freshData = data || [];
+
+  freshData.sort((a, b) => {
+    const aDone = a.status !== "in_progress";
+    const bDone = b.status !== "in_progress";
+    if (aDone && bDone) {
+      if (b.score !== a.score) return b.score - a.score;
+      return a.time_taken - b.time_taken;
+    }
+    if (aDone !== bDone) return aDone ? -1 : 1;
+    return (b.answered_count || 0) - (a.answered_count || 0);
+  });
+
+  const newHash = JSON.stringify(freshData);
+  if (newHash === lastBoardHash) return;
+  lastBoardHash = newHash;
+  submissions = freshData;
+
+  const board = document.getElementById("tv-leaderboard");
+  if (!board) return;
+
+  if (submissions.length === 0) {
+    board.innerHTML = `
+      <div class="card" style="text-align:center; padding: 60px 20px;">
+        <p class="muted" style="font-size: 1.2rem;">Waiting for students to scan the QR code and enter their name...</p>
+      </div>`;
+    return;
+  }
+
+  board.innerHTML = submissions.map((sub, index) => {
+    const isLive = sub.status === "in_progress";
+    const rankClass = !isLive && index === 0 ? "rank-1" : !isLive && index === 1 ? "rank-2" : !isLive && index === 2 ? "rank-3" : "";
+    const attempted = (sub.answers || []).filter(a => a.selected >= 0).length;
+    const blankCount = Math.max(0, sub.total - attempted);
+
+    const statusBadge = isLive
+      ? `<span class="live-status-pill status-live">● ATTEMPTED ${attempted}/${sub.total}${blankCount > 0 ? ` • ${blankCount} BLANK` : ""}</span>`
+      : `<span class="live-status-pill status-done">✓ ATTEMPTED ${attempted}/${sub.total}${blankCount > 0 ? ` • ${blankCount} LEFT BLANK` : " • ALL ATTEMPTED"}</span>`;
+
+    const cheatBadge = (sub.tab_switches || 0) > 0
+      ? `<span class="alert-pill">⚠️ LEFT SCREEN (${sub.tab_switches}x)</span>`
+      : "";
+
+    const miniBoxes = (sub.answers || []).map((ans, qIdx) => {
+      const cls = ans.selected >= 0 ? "right" : "";
+      return `<span class="q-box ${cls}">${qIdx + 1}</span>`;
+    }).join("");
+
+    const rankDisplay = isLive ? "•" : `#${index + 1}`;
+    const scoreDisplay = isLive
+      ? `<div class="score-pill" style="color: var(--warning);">Solving...</div>`
+      : `<div class="score-pill">${sub.score} / ${sub.total} Score</div>`;
+
+    return `
+      <div class="leaderboard-row" onclick="openBreakdown('${sub.id}')">
+        <div class="rank-badge ${rankClass}">${rankDisplay}</div>
+        <div>
+          <div class="student-header-line">
+            <span class="student-title">${escapeHtml(sub.student_name)}</span>
+            ${statusBadge} ${cheatBadge}
+          </div>
+          <div class="q-mini-grid">${miniBoxes}</div>
+        </div>
+        <div class="row-right-stats">
+          ${scoreDisplay}
+          <div class="time-pill">${isLive ? "In Progress" : "⏱ " + formatTime(sub.time_taken)}</div>
+          <button class="btn btn-outline btn-sm hide-mobile">Open Sheet</button>
+        </div>
+      </div>`;
+  }).join("");
+}
+
+function openBreakdown(subId) {
+  const sub = submissions.find(s => s.id === subId);
+  if (!sub) return;
+
+  const attempted = (sub.answers || []).filter(a => a.selected >= 0).length;
+  const blankCount = Math.max(0, sub.total - attempted);
+  const isLive = sub.status === "in_progress";
+
+  document.getElementById("modal-student-name").innerText = sub.student_name;
+  document.getElementById("modal-student-meta").innerText =
+    `${isLive ? "Live Score" : "Final Score"}: ${sub.score}/${sub.total} • Attempted: ${attempted}/${sub.total} (${blankCount} Blank) • Time: ${formatTime(sub.time_taken)} • Screen Exits: ${sub.tab_switches || 0}`;
+
+  const list = document.getElementById("modal-questions-list");
+  list.innerHTML = sub.answers.map((ans, idx) => {
+    const isUnanswered = ans.selected < 0;
+    const pickedText = isUnanswered ? "Left Blank (Not Attempted)" : ans.options[ans.selected];
+    const correctText = ans.options[ans.correct];
+    const cardClass = isUnanswered ? "" : (ans.isCorrect ? "correct" : "wrong");
+    const colorStyle = isUnanswered ? "var(--muted)" : (ans.isCorrect ? "var(--success)" : "var(--danger)");
+
+    return `
+      <div class="review-item ${cardClass}">
+        <div style="font-weight: 600; margin-bottom: 6px;">Q${idx + 1}. ${escapeHtml(ans.question)}</div>
+        <div style="font-size: 0.94rem;">
+          Student Answer: <strong style="color:${colorStyle}">${escapeHtml(pickedText)}</strong>
+          ${!isUnanswered && !ans.isCorrect ? `<br/>Correct Answer: <strong style="color:var(--success)">${escapeHtml(correctText)}</strong>` : ""}
+        </div>
+      </div>`;
+  }).join("");
+
+  document.getElementById("breakdown-modal").classList.remove("hidden");
+}
+
+function closeModal() {
+  document.getElementById("breakdown-modal").classList.add("hidden");
+}
+
+// ==========================================
+// 5. HIDDEN TEACHER ADMIN PANEL (?mode=admin)
+// ==========================================
+function renderAdminLogin() {
+  document.getElementById("app").innerHTML = `
+    <div class="container" style="margin-top: 60px;">
+      <div class="card">
+        <span class="brand-badge">TEACHER ADMIN</span>
+        <h2 style="margin-bottom: 12px;">Future Track Coaching Admin</h2>
+        <input type="password" id="admin-pin-input" placeholder="Enter Admin Password" onkeyup="if(event.key==='Enter') checkAdminPin()" />
+        <button class="btn btn-full" onclick="checkAdminPin()">Unlock Admin Dashboard</button>
+      </div>
+    </div>`;
+}
+
+function checkAdminPin() {
+  const pin = document.getElementById("admin-pin-input").value.trim();
+  if (pin !== appSettings.admin_pin) return alert("Incorrect Admin Password!");
+  renderAdminDashboard();
+}
+
+function renderAdminDashboard() {
+  const baseUrl = window.location.origin + window.location.pathname;
+  const tvLink = `${baseUrl}?mode=tv&key=${appSettings.tv_secret_key}`;
+
+  document.getElementById("app").innerHTML = `
+    <div class="container" style="max-width: 960px;">
+      <div class="brand-header">
+        <span class="brand-badge">ADMIN CONTROL PANEL</span>
+        <h1>Future Track Coaching Live Quizzes</h1>
+      </div>
+
+      <!-- Private Smart Board Link Control -->
+      <div class="card">
+        <h3>Private Smart Board Link (Operator Only)</h3>
+        <p class="muted" style="margin: 6px 0 12px;">Share this link ONLY with the Smart Board operator. Generating a new link immediately blocks any previously shared link.</p>
+        <input type="text" id="tv-link-box" value="${tvLink}" readonly />
+        <div style="display:flex; gap:10px; flex-wrap:wrap;">
+          <button class="btn" onclick="copyTvLink()">Copy Smart Board Link</button>
+          <button class="btn btn-danger" onclick="rotateTvSecretKey()">Generate New Link (Block Old)</button>
+        </div>
+      </div>
+
+      <!-- Manage Existing Quizzes, Analytics & Single-Student Delete -->
+      <div class="card">
+        <h3 style="margin-bottom: 14px;">Quizzes, Performance Analytics &amp; Student Manager</h3>
+        ${allQuizzes.map(q => `
+          <div class="quiz-item" style="padding: 14px 0; border-bottom: 1px solid var(--border); flex-wrap: wrap;">
+            <div>
+              <strong>${escapeHtml(q.title)}</strong>
+              <span class="brand-badge" style="margin-left:8px;">${q.is_active ? "LIVE" : "HIDDEN"}</span>
+              <div class="muted">${q.questions.length} Questions</div>
+            </div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <button class="btn btn-sm btn-success" onclick="openQuizAnalytics('${q.id}')">📊 Analytics &amp; Students</button>
+              <button class="btn btn-sm" onclick="openAdminQr('${q.id}', '${escapeHtml(q.title).replace(/'/g, "\\'")}')">Student QR</button>
+              <button class="btn btn-sm btn-outline" onclick="toggleQuizActive('${q.id}', ${!q.is_active})">${q.is_active ? "Hide" : "Make Live"}</button>
+              <button class="btn btn-sm btn-danger" onclick="clearQuizResults('${q.id}')">Clear All</button>
+            </div>
+          </div>
+        `).join("")}
+      </div>
+
+      <!-- Quick Import Quiz via JSON or .json File -->
+      <div class="card">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+          <h3>Import Quiz via JSON / File</h3>
+          <button class="btn btn-sm btn-outline" onclick="fillSampleJson()">Fill Sample Format</button>
+        </div>
+        <p class="muted" style="margin-bottom:10px;">Upload a <strong>.json</strong> file or paste your quiz JSON below to publish instantly.</p>
+        <input type="file" id="json-file-input" accept=".json,application/json" onchange="handleJsonFileUpload(event)" style="margin-bottom:12px; color: var(--muted);" />
+        <textarea id="json-quiz-input" rows="7" placeholder='{
+  "title": "Class 12 Accountancy - Issue of Shares",
+  "questions": [
+    {
+      "q": "Maximum amount of discount on reissue of forfeited shares cannot exceed:",
+      "options": ["10% of face value", "Amount forfeited on those shares", "Paid-up value", "Called-up value"],
+      "answer": 1
+    }
+  ]
 }'></textarea>
         <button class="btn btn-success btn-full" onclick="importQuizFromJson()">Import &amp; Publish JSON Quiz</button>
       </div>
@@ -567,9 +844,499 @@ async function updateAdminPassword() {
   appSettings.admin_pin = newPass;
   localStorage.setItem("ftc_settings", JSON.stringify(appSettings));
   document.getElementById("new-admin-pass").value = "";
-  alert("Admin password updated!");
+  alert("Admin password updated in Supabase!");
+}
+// ==========================================
+// 6. QUIZ ANALYTICS WITH GRAPHS & STUDENT DELETE
+// ==========================================
+let currentAnalyticsQuizId = null;
+let analyticsCharts = [];
+
+function destroyAnalyticsCharts() {
+  analyticsCharts.forEach(ch => {
+    try { ch.destroy(); } catch (e) {}
+  });
+  analyticsCharts = [];
 }
 
+async function openQuizAnalytics(quizId) {
+  currentAnalyticsQuizId = quizId;
+  const quiz = allQuizzes.find(q => q.id === quizId);
+  if (!quiz) return;
+
+  destroyAnalyticsCharts();
+  document.getElementById("analytics-quiz-title").innerText = quiz.title;
+  document.getElementById("analytics-quiz-meta").innerText = "Loading student performance data...";
+  document.getElementById("analytics-body").innerHTML = `<p class="muted">Calculating batch averages and building graphs...</p>`;
+  document.getElementById("analytics-modal").classList.remove("hidden");
+
+  const { data, error } = await db
+    .from("submissions")
+    .select("*")
+    .eq("quiz_id", quizId)
+    .order("score", { ascending: false })
+    .order("time_taken", { ascending: true });
+
+  if (error) {
+    document.getElementById("analytics-body").innerHTML = `<p style="color:var(--danger);">Error: ${error.message}</p>`;
+    return;
+  }
+
+  const rows = data || [];
+  const totalStudents = rows.length;
+  const totalQ = quiz.questions.length;
+
+  if (totalStudents === 0) {
+    document.getElementById("analytics-quiz-meta").innerText = "0 Attempts Recorded";
+    document.getElementById("analytics-body").innerHTML = `<p class="muted">No students have attempted this quiz yet.</p>`;
+    return;
+  }
+
+  const sumScores = rows.reduce((acc, r) => acc + r.score, 0);
+  const avgScore = +(sumScores / totalStudents).toFixed(2);
+  const avgPercent = Math.round((avgScore / totalQ) * 100);
+
+  const highPerformers = rows.filter(r => (r.score / totalQ) >= 0.80);
+  const goodTier = rows.filter(r => (r.score / totalQ) >= 0.60 && (r.score / totalQ) < 0.80);
+  const midTier = rows.filter(r => (r.score / totalQ) >= 0.40 && (r.score / totalQ) < 0.60);
+  const lowScorers = rows.filter(r => (r.score / totalQ) < 0.40);
+
+  const aboveAvgStudents = rows.filter(r => r.score > avgScore);
+  const belowAvgStudents = rows.filter(r => r.score < avgScore);
+
+  document.getElementById("analytics-quiz-meta").innerText =
+    `${totalStudents} Students • Batch Average: ${avgScore} / ${totalQ} (${avgPercent}%)`;
+
+  const questionStats = quiz.questions.map((qItem, qIdx) => {
+    let correctCount = 0;
+    let attemptedCount = 0;
+    const wrongStudents = [];
+
+    rows.forEach(student => {
+      const ansObj = (student.answers || [])[qIdx];
+      if (!ansObj || ansObj.selected < 0) return;
+      attemptedCount++;
+      if (ansObj.isCorrect) {
+        correctCount++;
+      } else {
+        wrongStudents.push(`${student.student_name} (picked "${qItem.options[ansObj.selected]}")`);
+      }
+    });
+
+    const accuracy = attemptedCount > 0 ? Math.round((correctCount / attemptedCount) * 100) : 0;
+    return {
+      qIdx,
+      question: qItem.q,
+      correctOption: qItem.options[qItem.answer],
+      correctCount,
+      attemptedCount,
+      accuracy,
+      wrongStudents
+    };
+  });
+
+  const hardestQuestions = [...questionStats].sort((a, b) => a.accuracy - b.accuracy);
+  const isAdminView = mode === "admin";
+
+  document.getElementById("analytics-body").innerHTML = `
+    <div class="stats-grid-4">
+      <div class="stat-box">
+        <strong style="color:#60a5fa;">${avgScore} / ${totalQ}</strong>
+        <span class="muted">Batch Average (${avgPercent}%)</span>
+      </div>
+      <div class="stat-box">
+        <strong style="color:var(--success);">${highPerformers.length}</strong>
+        <span class="muted">Top Scorers (≥80%)</span>
+      </div>
+      <div class="stat-box">
+        <strong style="color:#38bdf8;">${aboveAvgStudents.length}</strong>
+        <span class="muted">Above Average</span>
+      </div>
+      <div class="stat-box">
+        <strong style="color:var(--danger);">${lowScorers.length}</strong>
+        <span class="muted">Low Marks (&lt;40%)</span>
+      </div>
+    </div>
+
+    <div class="charts-grid-2">
+      <div class="chart-card">
+        <h4>Performance Tier Distribution</h4>
+        <div class="chart-canvas-wrap">
+          <canvas id="tier-doughnut-chart"></canvas>
+        </div>
+      </div>
+      <div class="chart-card">
+        <h4>Student Scores vs. Batch Average (${avgScore})</h4>
+        <div class="chart-canvas-wrap">
+          <canvas id="student-scores-chart"></canvas>
+        </div>
+      </div>
+    </div>
+
+    <div class="chart-card" style="margin-bottom: 16px;">
+      <h4>Question-by-Question Accuracy (%)</h4>
+      <div class="chart-canvas-wrap" style="height: 210px;">
+        <canvas id="question-accuracy-chart"></canvas>
+      </div>
+    </div>
+
+    <div class="analytics-section">
+      <h4>Student Performance Breakdown</h4>
+      <p style="margin-bottom:6px; font-size:0.92rem;">
+        <strong style="color:var(--success);">🌟 Good / High Marks (≥80%):</strong>
+        ${highPerformers.length ? highPerformers.map(s => `${escapeHtml(s.student_name)} (${s.score}/${totalQ})`).join(", ") : "None yet"}
+      </p>
+      <p style="margin-bottom:6px; font-size:0.92rem;">
+        <strong style="color:#60a5fa;">📈 Above Class Average (&gt;${avgScore}):</strong>
+        ${aboveAvgStudents.length ? aboveAvgStudents.map(s => `${escapeHtml(s.student_name)} (${s.score})`).join(", ") : "None"}
+      </p>
+      <p style="margin-bottom:6px; font-size:0.92rem;">
+        <strong style="color:var(--warning);">📉 Below Class Average (&lt;${avgScore}):</strong>
+        ${belowAvgStudents.length ? belowAvgStudents.map(s => `${escapeHtml(s.student_name)} (${s.score})`).join(", ") : "None"}
+      </p>
+      <p style="font-size:0.92rem;">
+        <strong style="color:var(--danger);">⚠️ Needs Extra Practice (&lt;40%):</strong>
+        ${lowScorers.length ? lowScorers.map(s => `${escapeHtml(s.student_name)} (${s.score}/${totalQ})`).join(", ") : "None"}
+      </p>
+    </div>
+
+    <div class="analytics-section">
+      <h4>Question-by-Question Analysis (Sorted from Most Missed to Easiest)</h4>
+      ${hardestQuestions.map(qs => {
+        const barColor = qs.accuracy >= 75 ? "var(--success)" : qs.accuracy >= 45 ? "var(--warning)" : "var(--danger)";
+        return `
+          <div class="review-item" style="margin-bottom:10px;">
+            <div style="display:flex; justify-content:space-between; gap:8px; font-weight:600;">
+              <span>Q${qs.qIdx + 1}. ${escapeHtml(qs.question)}</span>
+              <span style="color:${barColor}; white-space:nowrap;">${qs.accuracy}% Correct (${qs.correctCount}/${qs.attemptedCount})</span>
+            </div>
+            <div class="acc-bar-bg">
+              <div class="acc-bar-fill" style="width:${qs.accuracy}%; background:${barColor};"></div>
+            </div>
+            <div style="font-size:0.85rem; margin-top:4px;">
+              <span style="color:var(--success);">✔ Right Answer: <strong>${escapeHtml(qs.correctOption)}</strong></span><br/>
+              <span style="color:var(--danger);">✘ Got it Wrong (${qs.wrongStudents.length}):</span>
+              <span class="muted">${qs.wrongStudents.length ? escapeHtml(qs.wrongStudents.join(", ")) : "Nobody got this wrong!"}</span>
+            </div>
+          </div>`;
+      }).join("")}
+    </div>
+
+    <div class="analytics-section">
+      <h4>Student Entries (${rows.length})</h4>
+      ${rows.map(sub => {
+        const att = (sub.answers || []).filter(a => a.selected >= 0).length;
+        const blk = Math.max(0, sub.total - att);
+        return `
+          <div class="quiz-item" style="padding:10px 0; border-bottom:1px solid var(--border); flex-wrap:wrap;">
+            <div>
+              <strong>${escapeHtml(sub.student_name)}</strong>
+              <span class="muted"> • Score: ${sub.score}/${sub.total} • Attempted: ${att}/${sub.total} (${blk} Blank) • Time: ${formatTime(sub.time_taken)}</span>
+              <div class="muted" style="font-size:0.8rem;">
+                Screen Exits: ${sub.tab_switches || 0} • Status: ${sub.status}
+              </div>
+            </div>
+            ${isAdminView ? `
+              <button class="btn btn-sm btn-danger" onclick="deleteSingleStudent('${sub.id}', '${escapeHtml(sub.student_name).replace(/'/g, "\\'")}')">
+                🗑️ Delete Entry
+              </button>` : ""}
+          </div>`;
+      }).join("")}
+    </div>
+  `;
+
+  if (typeof Chart !== "undefined") {
+    Chart.defaults.color = "#94a3b8";
+    Chart.defaults.borderColor = "rgba(255, 255, 255, 0.08)";
+
+    const tierCtx = document.getElementById("tier-doughnut-chart");
+    if (tierCtx) {
+      analyticsCharts.push(new Chart(tierCtx, {
+        type: "doughnut",
+        data: {
+          labels: ["Top (≥80%)", "Good (60-79%)", "Average (40-59%)", "Low (<40%)"],
+          datasets: [{
+            data: [highPerformers.length, goodTier.length, midTier.length, lowScorers.length],
+            backgroundColor: ["#10b981", "#3b82f6", "#f59e0b", "#ef4444"],
+            borderWidth: 0
+          }]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          cutout: "62%",
+          plugins: { legend: { position: "bottom", labels: { boxWidth: 12, padding: 10 } } }
+        }
+      }));
+    }
+
+    const scoreCtx = document.getElementById("student-scores-chart");
+    if (scoreCtx) {
+      analyticsCharts.push(new Chart(scoreCtx, {
+        data: {
+          labels: rows.map(r => r.student_name),
+          datasets: [
+            {
+              type: "bar",
+              label: "Student Score",
+              data: rows.map(r => r.score),
+              backgroundColor: rows.map(r => r.score >= avgScore ? "rgba(16, 185, 129, 0.78)" : "rgba(59, 130, 246, 0.75)"),
+              borderRadius: 6
+            },
+            {
+              type: "line",
+              label: "Batch Average",
+              data: rows.map(() => avgScore),
+              borderColor: "#fbbf24",
+              borderDash: [6, 6],
+              borderWidth: 2,
+              pointRadius: 0
+            }
+          ]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          scales: {
+            y: { beginAtZero: true, max: totalQ }
+          },
+          plugins: { legend: { position: "bottom", labels: { boxWidth: 12 } } }
+        }
+      }));
+    }
+
+    const qCtx = document.getElementById("question-accuracy-chart");
+    if (qCtx) {
+      analyticsCharts.push(new Chart(qCtx, {
+        type: "bar",
+        data: {
+          labels: questionStats.map(q => "Q" + (q.qIdx + 1)),
+          datasets: [{
+            label: "Accuracy %",
+            data: questionStats.map(q => q.accuracy),
+            backgroundColor: questionStats.map(q =>
+              q.accuracy >= 75 ? "rgba(16, 185, 129, 0.8)" :
+              q.accuracy >= 45 ? "rgba(245, 158, 11, 0.8)" :
+              "rgba(239, 68, 68, 0.8)"
+            ),
+            borderRadius: 6
+          }]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          scales: {
+            y: { beginAtZero: true, max: 100 }
+          },
+          plugins: { legend: { display: false } }
+        }
+      }));
+    }
+  }
+}
+
+async function deleteSingleStudent(subId, studentName) {
+  if (!confirm(`Delete ${studentName}'s result permanently? They will also be able to re-attempt if needed.`)) return;
+  const { error } = await db.from("submissions").delete().eq("id", subId);
+  if (error) return alert("Failed to delete: " + error.message);
+  await openQuizAnalytics(currentAnalyticsQuizId);
+}
+
+function closeAnalyticsModal() {
+  destroyAnalyticsCharts();
+  document.getElementById("analytics-modal").classList.add("hidden");
+}
+
+// ==========================================
+// 7. JSON IMPORT & MANUAL BUILDER
+// ==========================================
+function handleJsonFileUpload(event) {
+  const file = event.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = (e) => {
+    document.getElementById("json-quiz-input").value = e.target.result;
+  };
+  reader.readAsText(file);
+}
+
+function fillSampleJson() {
+  const sample = {
+    title: "Class 11 Statistics - Rank Correlation (With Table & Diagram Support)",
+    questions: [
+      {
+        q: "Calculate Spearman's rank correlation coefficient for the given data:",
+        table: [
+          ["Judge X", 1, 2, 3, 4, 5],
+          ["Judge Y", 5, 4, 3, 2, 1]
+        ],
+        options: ["-1.0", "+1.0", "0.0", "-0.5"],
+        answer: 0
+      },
+      {
+        q: "Optional diagram example: paste an image URL or Base64 string in 'image' if needed.",
+        image: "",
+        options: ["Option A", "Option B", "Option C", "Option D"],
+        answer: 0
+      }
+    ]
+  };
+  document.getElementById("json-quiz-input").value = JSON.stringify(sample, null, 2);
+}
+
+async function importQuizFromJson() {
+  const raw = document.getElementById("json-quiz-input").value.trim();
+  if (!raw) return alert("Please paste JSON or select a .json file first!");
+
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    return alert("Invalid JSON format! Check for missing commas or quotes.\n\nError: " + err.message);
+  }
+
+  let title = "";
+  let questions = [];
+
+  if (Array.isArray(parsed)) {
+    title = prompt("Enter a Quiz Title for these " + parsed.length + " questions:");
+    if (!title || !title.trim()) return;
+    title = title.trim();
+    questions = parsed;
+  } else if (parsed && typeof parsed === "object") {
+    title = (parsed.title || "").trim();
+    questions = parsed.questions || [];
+    if (!title) {
+      title = prompt("Enter a Quiz Title:");
+      if (!title || !title.trim()) return;
+      title = title.trim();
+    }
+  }
+
+  if (!Array.isArray(questions) || questions.length === 0) {
+    return alert("No questions found in JSON! Make sure there is a 'questions' array.");
+  }
+
+  for (let i = 0; i < questions.length; i++) {
+    const item = questions[i];
+    if (!item.q || !Array.isArray(item.options) || item.options.length < 2 || typeof item.answer !== "number") {
+      return alert(`Question #${i + 1} is invalid. Each item needs "q", "options" array, and numeric "answer" index (0 for Option A, 1 for B, 2 for C, 3 for D).`);
+    }
+  }
+
+  const newId = "quiz_" + Date.now();
+  const { error } = await db.from("quizzes").insert([{
+    id: newId,
+    title,
+    is_active: true,
+    questions
+  }]);
+
+  if (error) return alert("Database error: " + error.message);
+
+  localStorage.removeItem("ftc_quizzes");
+  alert(`Successfully imported "${title}" (${questions.length} questions)!`);
+  window.location.reload();
+}
+
+let builderCount = 0;
+function addQuestionField() {
+  builderCount++;
+  const container = document.getElementById("admin-questions-builder");
+  const div = document.createElement("div");
+  div.className = "review-item";
+  div.innerHTML = `
+    <strong>Question ${builderCount}</strong>
+    <input type="text" class="q-text" placeholder="Enter question text..." />
+    <div class="grid-2">
+      <input type="text" class="q-opt0" placeholder="Option A" />
+      <input type="text" class="q-opt1" placeholder="Option B" />
+      <input type="text" class="q-opt2" placeholder="Option C" />
+      <input type="text" class="q-opt3" placeholder="Option D" />
+    </div>
+    <label class="muted">Correct Option:</label>
+    <select class="q-ans">
+      <option value="0">Option A</option>
+      <option value="1">Option B</option>
+      <option value="2">Option C</option>
+      <option value="3">Option D</option>
+    </select>`;
+  container.appendChild(div);
+}
+
+async function saveNewQuiz() {
+  const title = document.getElementById("new-quiz-title").value.trim();
+  if (!title) return alert("Enter a quiz title!");
+
+  const blocks = document.querySelectorAll("#admin-questions-builder .review-item");
+  const questions = [];
+  blocks.forEach(b => {
+    const q = b.querySelector(".q-text").value.trim();
+    const options = [
+      b.querySelector(".q-opt0").value.trim(),
+      b.querySelector(".q-opt1").value.trim(),
+      b.querySelector(".q-opt2").value.trim(),
+      b.querySelector(".q-opt3").value.trim()
+    ];
+    const answer = parseInt(b.querySelector(".q-ans").value, 10);
+    if (q && options.every(o => o !== "")) {
+      questions.push({ q, options, answer });
+    }
+  });
+
+  if (questions.length === 0) return alert("Add at least 1 complete question with all 4 options!");
+
+  const newId = "quiz_" + Date.now();
+  const { error } = await db.from("quizzes").insert([{ id: newId, title, is_active: true, questions }]);
+  if (error) return alert("Error saving quiz: " + error.message);
+
+  localStorage.removeItem("ftc_quizzes");
+  alert("Quiz published successfully!");
+  window.location.reload();
+}
+
+async function toggleQuizActive(quizId, makeActive) {
+  await db.from("quizzes").update({ is_active: makeActive }).eq("id", quizId);
+  localStorage.removeItem("ftc_quizzes");
+  window.location.reload();
+}
+
+async function clearQuizResults(quizId) {
+  if (!confirm("Delete ALL student submissions for this quiz?")) return;
+  await db.from("submissions").delete().eq("quiz_id", quizId);
+  localStorage.removeItem("ftc_session_" + quizId);
+  alert("Smart Board cleared for this quiz!");
+}
+
+function copyTvLink() {
+  const box = document.getElementById("tv-link-box");
+  box.select();
+  navigator.clipboard.writeText(box.value);
+  alert("Private Smart Board link copied!");
+}
+
+async function rotateTvSecretKey() {
+  const newKey = "ftc-" + Math.random().toString(36).substring(2, 10);
+  await db.from("settings").update({ tv_secret_key: newKey }).eq("id", 1);
+  appSettings.tv_secret_key = newKey;
+  localStorage.setItem("ftc_settings", JSON.stringify(appSettings));
+  renderAdminDashboard();
+  alert("New Smart Board link generated! Any previous link is now blocked.");
+}
+
+function openAdminQr(quizId, title) {
+  const baseUrl = window.location.origin + window.location.pathname;
+  const studentUrl = `${baseUrl}?quiz=${encodeURIComponent(quizId)}`;
+  document.getElementById("qr-modal-title").innerText = title;
+  document.getElementById("admin-qr-link").value = studentUrl;
+
+  const box = document.getElementById("admin-qr-box");
+  box.innerHTML = "";
+  new QRCode(box, { text: studentUrl, width: 180, height: 180 });
+  document.getElementById("qr-modal").classList.remove("hidden");
+}
+
+function closeQrModal() {
   document.getElementById("qr-modal").classList.add("hidden");
 }
 
