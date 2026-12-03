@@ -4,11 +4,15 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Future Track Coaching Live Quizzes</title>
-  <link rel="stylesheet" href="style.css?v=9" />
+  <link rel="stylesheet" href="style.css?v=11" />
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 </head>
 <body>
+  <div class="ambient-orb orb-1"></div>
+  <div class="ambient-orb orb-2"></div>
+
   <div id="app">
     <div class="loader-screen">
       <div class="spinner"></div>
@@ -18,7 +22,7 @@
 
   <!-- Question-by-Question Result Modal (Smart Board) -->
   <div id="breakdown-modal" class="modal hidden" onclick="if(event.target===this) closeModal()">
-    <div class="modal-card">
+    <div class="modal-card spatial-glass">
       <div class="modal-header">
         <div>
           <span class="brand-badge">DETAILED ANSWER SHEET</span>
@@ -33,24 +37,24 @@
 
   <!-- QR Preview Modal (Admin Panel) -->
   <div id="qr-modal" class="modal hidden" onclick="if(event.target===this) closeQrModal()">
-    <div class="modal-card" style="max-width: 420px; text-align: center;">
+    <div class="modal-card spatial-glass" style="max-width: 420px; text-align: center;">
       <div class="modal-header">
         <h3 id="qr-modal-title">Student Quiz QR</h3>
         <button class="btn-close" onclick="closeQrModal()">✕</button>
       </div>
-      <div id="admin-qr-box" style="background: white; padding: 18px; border-radius: 14px; display: inline-block; margin: 12px 0;"></div>
+      <div id="admin-qr-box" style="background: white; padding: 18px; border-radius: 18px; display: inline-block; margin: 12px 0; box-shadow: 0 12px 30px rgba(0,0,0,0.35);"></div>
       <p class="muted" style="margin-bottom: 14px;">Students scan this QR code to open the quiz directly on their phones.</p>
       <input type="text" id="admin-qr-link" readonly style="text-align: center; font-size: 0.85rem;" />
       <button class="btn btn-full" onclick="copyAdminQuizLink()">Copy Student Quiz Link</button>
     </div>
   </div>
 
-  <!-- Quiz Analytics & Student Manager Modal (Smart Board & Admin) -->
+  <!-- Quiz Analytics & Graph Modal (Smart Board & Admin) -->
   <div id="analytics-modal" class="modal hidden" onclick="if(event.target===this) closeAnalyticsModal()">
-    <div class="modal-card" style="max-width: 900px;">
+    <div class="modal-card spatial-glass" style="max-width: 960px;">
       <div class="modal-header">
         <div>
-          <span class="brand-badge">QUIZ ANALYTICS &amp; STUDENT MANAGER</span>
+          <span class="brand-badge">SPATIAL QUIZ ANALYTICS &amp; INSIGHTS</span>
           <h2 id="analytics-quiz-title">Quiz Analytics</h2>
           <p id="analytics-quiz-meta" class="muted"></p>
         </div>
@@ -67,6 +71,6 @@
       });
     }
   </script>
-  <script src="app.js?v=9"></script>
+  <script src="app.js?v=11"></script>
 </body>
 </html>
