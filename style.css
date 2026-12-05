@@ -492,7 +492,7 @@ input:focus, select:focus, textarea:focus {
   border-radius: 99px;
 }
 
-/* Anti-Cheat Copy Lock & Faint Watermark */
+/* Anti-Cheat Copy Lock, Watermark & Full-Screen Red Alert */
 .no-copy {
   -webkit-user-select: none;
   -moz-user-select: none;
@@ -514,31 +514,28 @@ input:focus, select:focus, textarea:focus {
   transform: rotate(-18deg);
   overflow: hidden;
 }
-
-.grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-
-/* Responsive Mobile Layout */
-@media (max-width: 768px) {
-  .tv-top { flex-direction: column; align-items: stretch; }
-  .tv-qr-box { justify-content: center; }
-  .grid-2 { grid-template-columns: 1fr; }
-  .charts-grid-2 { grid-template-columns: 1fr; }
-  .stats-grid-4 { grid-template-columns: repeat(2, 1fr); }
-  .leaderboard-row {
-    grid-template-columns: 42px minmax(0, 1fr);
-    padding: 14px;
-    gap: 10px;
-  }
-  .row-right-stats {
-    grid-column: 2;
-    justify-content: space-between;
-    border-top: 1px solid var(--border);
-    padding-top: 8px;
-    margin-top: 2px;
-  }
-  .hide-mobile { display: none; }
+.anticheat-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 999;
+  background: rgba(153, 27, 27, 0.96);
+  backdrop-filter: blur(14px);
+  color: #ffffff;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 24px;
 }
-
+.anticheat-overlay.hidden {
+  display: none !important;
+}
+.anticheat-overlay h2 {
+  font-size: 2rem;
+  font-weight: 800;
+  letter-spacing: 0.5px;
+}
 
 /* Question Data Tables & Diagram Images */
 .q-table-wrap {
@@ -575,4 +572,28 @@ table.q-data-table th {
   border: 1px solid var(--border-highlight);
   background: rgba(255, 255, 255, 0.96);
   padding: 8px;
+}
+
+.grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+
+/* Responsive Mobile Layout */
+@media (max-width: 768px) {
+  .tv-top { flex-direction: column; align-items: stretch; }
+  .tv-qr-box { justify-content: center; }
+  .grid-2 { grid-template-columns: 1fr; }
+  .charts-grid-2 { grid-template-columns: 1fr; }
+  .stats-grid-4 { grid-template-columns: repeat(2, 1fr); }
+  .leaderboard-row {
+    grid-template-columns: 42px minmax(0, 1fr);
+    padding: 14px;
+    gap: 10px;
+  }
+  .row-right-stats {
+    grid-column: 2;
+    justify-content: space-between;
+    border-top: 1px solid var(--border);
+    padding-top: 8px;
+    margin-top: 2px;
+  }
+  .hide-mobile { display: none; }
 }
