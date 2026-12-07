@@ -16,7 +16,6 @@ let allQuizzes = JSON.parse(localStorage.getItem("ftc_quizzes") || "[]");
 let activeQuizId = null;
 let submissions = [];
 
-// Generate or retrieve persistent Device ID for 1-attempt enforcement
 function getDeviceId() {
   let id = localStorage.getItem("ftc_device_id");
   if (!id) {
@@ -26,7 +25,6 @@ function getDeviceId() {
   return id;
 }
 
-// Fetch student's public IPv4 address silently for backend logging
 async function getPublicIp() {
   try {
     const controller = new AbortController();
@@ -95,7 +93,7 @@ function routeApp() {
 }
 
 // ==========================================
-// 3. STUDENT VIEW (SHUFFLED OPTIONS, 1-ATTEMPT LOCK, ANTI-CHEAT)
+// 3. STUDENT VIEW (SHUFFLED OPTIONS, 1-ATTEMPT LOCK, WARNING-ONLY ANTI-CHEAT)
 // ==========================================
 let studentAnswers = {};
 let shuffledOrderMap = {};
@@ -237,7 +235,6 @@ function renderAttemptBlockedScreen(quiz, studentName, score, timeTaken) {
       </div>
     </div>`;
 }
-
 function renderStudentNameEntry(quiz) {
   const app = document.getElementById("app");
   app.innerHTML = `
@@ -245,13 +242,13 @@ function renderStudentNameEntry(quiz) {
       <div class="brand-header">
         <span class="brand-badge"><span class="live-dot"></span>FUTURE TRACK COACHING</span>
         <h1>${escapeHtml(quiz.title)}</h1>
-        <p class="muted">${quiz.questions.length} Questions • 1 Attempt Only • 3-Strike Anti-Cheat Active</p>
+        <p class="muted">${quiz.questions.length} Questions • 1 Attempt Only • Live Anti-Cheat Monitor</p>
       </div>
       <div class="card">
         <label><strong>Enter Your Full Name</strong></label>
         <input type="text" id="student-name-input" placeholder="e.g. Aarav Sharma" autocomplete="name" />
         <p class="muted" style="font-size: 0.84rem; margin-bottom: 14px;">
-          ⚠️ Do not switch tabs, minimize browser, use split-screen, or open AI apps (Gemini/ChatGPT). On the <strong>3rd screen exit</strong>, your quiz will automatically close and lock.
+          ⚠️ Do not switch tabs or open Gemini, Siri, or Grok during the quiz—every screen exit is warned and reported live to the Smart Board.
         </p>
         <button class="btn btn-full" id="start-btn" onclick="beginStudentTest('${quiz.id}')">Start Quiz Now</button>
       </div>
@@ -364,6 +361,7 @@ async function handleCheatViolation() {
 
   tabSwitchCount++;
 
+  // Update live exit counter in Supabase for Smart Board without locking the quiz
   await db
     .from("submissions")
     .update({ tab_switches: tabSwitchCount })
@@ -372,19 +370,13 @@ async function handleCheatViolation() {
   const banner = document.getElementById("cheat-warning-banner");
   if (banner) {
     banner.style.display = "block";
-    banner.innerText = `⚠️ Screen exit warning (${tabSwitchCount}/3)! Reported live to Smart Board.`;
-  }
-
-  if (tabSwitchCount >= 3) {
-    closeAntiCheatOverlay();
-    await submitStudentTest(true);
-    return;
+    banner.innerText = `⚠️ Screen exit / AI overlay detected (${tabSwitchCount}x)! Reported live to Smart Board.`;
   }
 
   const overlay = document.getElementById("anticheat-alert-modal");
   const msg = document.getElementById("anticheat-alert-msg");
   if (overlay && msg) {
-    msg.innerHTML = `You left the quiz screen or opened another app/AI overlay.<br/><strong>Warning ${tabSwitchCount} of 3</strong> — On the 3rd exit, your quiz will automatically close and lock on the Smart Board.`;
+    msg.innerHTML = `You left the quiz screen or opened Gemini / Siri / Grok.<br/><strong>Screen Exit #${tabSwitchCount}</strong> — Your quiz is still open, but this exit has been recorded live on the Smart Board.`;
     overlay.classList.remove("hidden");
   }
 }
@@ -444,7 +436,7 @@ function renderActiveQuestionsScreen() {
         <p class="muted">Student: <strong>${escapeHtml(nameInput)}</strong> • Options Shuffled</p>
       </div>
       <div id="cheat-warning-banner" class="card" style="display:${tabSwitchCount > 0 ? "block" : "none"}; border-color: var(--danger); color: #fca5a5; text-align:center; font-weight:700;">
-        ⚠️ Screen exit warning (${tabSwitchCount}/3)! Reported live to Smart Board.
+        ⚠️ Screen exit / AI overlay detected (${tabSwitchCount}x)! Reported live to Smart Board.
       </div>
       <div id="questions-container">
         ${quiz.questions.map((item, qIdx) => {
@@ -463,7 +455,7 @@ function renderActiveQuestionsScreen() {
             </div>`;
         }).join("")}
       </div>
-      <button class="btn btn-success btn-full" id="submit-quiz-btn" onclick="submitStudentTest(false)">
+      <button class="btn btn-success btn-full" id="submit-quiz-btn" onclick="submitStudentTest()">
         Finish &amp; Lock Final Score
       </button>
     </div>`;
@@ -515,7 +507,7 @@ async function selectOption(qIdx, origOptIdx) {
   }
 }
 
-async function submitStudentTest(autoLockedByCheat = false) {
+async function submitStudentTest() {
   if (!currentSubmissionId || !activeStudentQuiz) return;
   const studentName = window.currentStudentName || "Student";
   const { score, answeredCount, timeTaken, detailedAnswers } = buildCurrentProgress();
@@ -540,7 +532,7 @@ async function submitStudentTest(autoLockedByCheat = false) {
     })
     .eq("id", subIdToLock);
 
-  if (error && !autoLockedByCheat) {
+  if (error) {
     currentSubmissionId = subIdToLock;
     alert("Submission failed. Please check your internet and tap Finish again.");
     if (btn) {
@@ -554,12 +546,9 @@ async function submitStudentTest(autoLockedByCheat = false) {
 
   document.getElementById("app").innerHTML = `
     <div class="container">
-      <div class="card" style="text-align:center; padding: 42px 20px; ${autoLockedByCheat ? "border-color: var(--danger);" : ""}">
-        <span class="brand-badge" style="${autoLockedByCheat ? "color: var(--danger); border-color: var(--danger);" : ""}">
-          ${autoLockedByCheat ? "🚨 AUTO-LOCKED (3/3 SCREEN EXITS)" : "FINAL RESULT LOCKED"}
-        </span>
-        <h1 style="margin: 12px 0;">${autoLockedByCheat ? `Quiz Terminated, ${escapeHtml(studentName)}` : `Well Done, ${escapeHtml(studentName)}!`}</h1>
-        ${autoLockedByCheat ? `<p style="color: #fca5a5; font-weight: 600; margin-bottom: 12px;">You switched tabs/apps 3 times. Your attempt has been locked and reported to the Smart Board.</p>` : ""}
+      <div class="card" style="text-align:center; padding: 42px 20px;">
+        <span class="brand-badge">FINAL RESULT LOCKED</span>
+        <h1 style="margin: 12px 0;">Well Done, ${escapeHtml(studentName)}!</h1>
         <p style="font-size: 1.4rem; margin-bottom: 8px; color: var(--success);">
           Score: <strong>${score} / ${activeStudentQuiz.questions.length}</strong>
         </p>
@@ -568,7 +557,6 @@ async function submitStudentTest(autoLockedByCheat = false) {
       </div>
     </div>`;
 }
-
 // ==========================================
 // 4. PRIVATE SMART BOARD / TV VIEW
 // ==========================================
@@ -610,7 +598,7 @@ async function verifyAndRenderSmartBoard() {
           <div>
             <strong style="font-size: 1.1rem; display:block; margin-bottom: 3px;">Scan QR to Join</strong>
             <span style="font-size: 0.85rem; color: #475569; display:block;">1 attempt per device</span>
-            <span style="font-size: 0.85rem; color: #475569; display:block;">3-strike anti-cheat active</span>
+            <span style="font-size: 0.85rem; color: #475569; display:block;">Live screen exit alerts</span>
           </div>
         </div>
       </div>
@@ -703,10 +691,8 @@ async function loadSubmissions(quizId) {
       : `<span class="live-status-pill status-done">✓ ATTEMPTED ${attempted}/${sub.total}${blankCount > 0 ? ` • ${blankCount} LEFT BLANK` : " • ALL ATTEMPTED"}</span>`;
 
     const exits = sub.tab_switches || 0;
-    const cheatBadge = exits >= 3
-      ? `<span class="alert-pill">🚨 AUTO-LOCKED (${exits}/3 EXITS)</span>`
-      : exits > 0
-      ? `<span class="alert-pill">⚠️ LEFT SCREEN (${exits}/3)</span>`
+    const cheatBadge = exits > 0
+      ? `<span class="alert-pill">⚠️ LEFT SCREEN (${exits}x)</span>`
       : "";
 
     const miniBoxes = (sub.answers || []).map((ans, qIdx) => {
@@ -748,7 +734,7 @@ function openBreakdown(subId) {
 
   document.getElementById("modal-student-name").innerText = sub.student_name;
   document.getElementById("modal-student-meta").innerText =
-    `${isLive ? "Live Score" : "Final Score"}: ${sub.score}/${sub.total} • Attempted: ${attempted}/${sub.total} (${blankCount} Blank) • Time: ${formatTime(sub.time_taken)} • Screen Exits: ${sub.tab_switches || 0}/3`;
+    `${isLive ? "Live Score" : "Final Score"}: ${sub.score}/${sub.total} • Attempted: ${attempted}/${sub.total} (${blankCount} Blank) • Time: ${formatTime(sub.time_taken)} • Screen Exits: ${sub.tab_switches || 0}`;
 
   const list = document.getElementById("modal-questions-list");
   list.innerHTML = sub.answers.map((ans, idx) => {
@@ -807,7 +793,6 @@ function renderAdminDashboard() {
         <h1>Future Track Coaching Live Quizzes</h1>
       </div>
 
-      <!-- Private Smart Board Link Control -->
       <div class="card">
         <h3>Private Smart Board Link (Operator Only)</h3>
         <p class="muted" style="margin: 6px 0 12px;">Share this link ONLY with the Smart Board operator. Generating a new link immediately blocks any previously shared link.</p>
@@ -818,7 +803,6 @@ function renderAdminDashboard() {
         </div>
       </div>
 
-      <!-- Manage Existing Quizzes, Analytics & Single-Student Delete -->
       <div class="card">
         <h3 style="margin-bottom: 14px;">Quizzes, Performance Analytics &amp; Student Manager</h3>
         ${allQuizzes.map(q => `
@@ -838,7 +822,6 @@ function renderAdminDashboard() {
         `).join("")}
       </div>
 
-      <!-- Quick Import Quiz via JSON or .json File -->
       <div class="card">
         <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
           <h3>Import Quiz via JSON / File</h3>
@@ -859,7 +842,6 @@ function renderAdminDashboard() {
         <button class="btn btn-success btn-full" onclick="importQuizFromJson()">Import &amp; Publish JSON Quiz</button>
       </div>
 
-      <!-- Create New Quiz Manually -->
       <div class="card">
         <h3>Or Build Quiz Question-by-Question</h3>
         <input type="text" id="new-quiz-title" placeholder="Quiz Title (e.g. Class 12 Macroeconomics - National Income)" />
@@ -870,7 +852,6 @@ function renderAdminDashboard() {
         </div>
       </div>
 
-      <!-- Change Admin Password -->
       <div class="card">
         <h3>Change Admin Password</h3>
         <p class="muted" style="margin: 6px 0 10px;">Update the password stored in Supabase for this Admin panel.</p>
@@ -895,7 +876,6 @@ async function updateAdminPassword() {
   document.getElementById("new-admin-pass").value = "";
   alert("Admin password updated in Supabase!");
 }
-
 // ==========================================
 // 6. QUIZ ANALYTICS WITH GRAPHS & STUDENT DELETE
 // ==========================================
@@ -1083,7 +1063,7 @@ async function openQuizAnalytics(quizId) {
               <strong>${escapeHtml(sub.student_name)}</strong>
               <span class="muted"> • Score: ${sub.score}/${sub.total} • Attempted: ${att}/${sub.total} (${blk} Blank) • Time: ${formatTime(sub.time_taken)}</span>
               <div class="muted" style="font-size:0.8rem;">
-                Screen Exits: ${sub.tab_switches || 0}/3 • Status: ${sub.status}
+                Screen Exits: ${sub.tab_switches || 0} • Status: ${sub.status}
               </div>
             </div>
             ${isAdminView ? `
