@@ -29,7 +29,6 @@ body {
   position: relative;
 }
 
-/* Spatial Ambient Depth Orbs */
 .ambient-orb {
   position: fixed;
   border-radius: 50%;
@@ -109,7 +108,6 @@ body {
   box-shadow: 0 0 10px var(--success);
 }
 
-/* Spatial Floating Glass Panels */
 .card, .spatial-glass {
   background: var(--glass);
   backdrop-filter: blur(22px) saturate(160%);
@@ -182,7 +180,6 @@ input:focus, select:focus, textarea:focus {
 }
 .btn-outline:hover { background: rgba(255, 255, 255, 0.12); }
 
-/* Student Questions */
 .question-block { margin-bottom: 18px; }
 .question-title { font-size: 1.07rem; font-weight: 600; margin-bottom: 14px; line-height: 1.48; }
 .option-btn {
@@ -210,7 +207,6 @@ input:focus, select:focus, textarea:focus {
   font-weight: 600;
 }
 
-/* Smart Board Spatial Header */
 .tv-top {
   display: flex;
   justify-content: space-between;
@@ -245,7 +241,6 @@ input:focus, select:focus, textarea:focus {
   box-shadow: 0 12px 28px rgba(0, 0, 0, 0.35);
 }
 
-/* Spatial Leaderboard Row */
 .leaderboard-row {
   display: grid;
   grid-template-columns: 56px minmax(0, 1fr) auto;
@@ -310,7 +305,6 @@ input:focus, select:focus, textarea:focus {
   white-space: nowrap;
 }
 
-/* Status & Anti-Cheat Pills */
 .live-status-pill {
   display: inline-flex;
   align-items: center;
@@ -342,7 +336,6 @@ input:focus, select:focus, textarea:focus {
   border: 1px solid rgba(248, 113, 113, 0.5);
 }
 
-/* Spaced Spatial Question Boxes */
 .q-mini-grid {
   display: flex;
   flex-wrap: wrap;
@@ -368,7 +361,6 @@ input:focus, select:focus, textarea:focus {
   box-shadow: 0 0 10px rgba(16, 185, 129, 0.2);
 }
 
-/* Spatial Modals */
 .modal {
   position: fixed;
   inset: 0;
@@ -423,7 +415,6 @@ input:focus, select:focus, textarea:focus {
 .review-item.correct { border-left: 5px solid var(--success); }
 .review-item.wrong { border-left: 5px solid var(--danger); }
 
-/* Analytics & Graphs Layout */
 .stats-grid-4 {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
@@ -492,7 +483,6 @@ input:focus, select:focus, textarea:focus {
   border-radius: 99px;
 }
 
-/* Anti-Cheat Copy Lock, Watermark & Full-Screen Red Alert */
 .no-copy {
   -webkit-user-select: none;
   -moz-user-select: none;
@@ -537,7 +527,6 @@ input:focus, select:focus, textarea:focus {
   letter-spacing: 0.5px;
 }
 
-/* Question Data Tables & Diagram Images */
 .q-table-wrap {
   overflow-x: auto;
   margin: 12px 0;
@@ -576,7 +565,6 @@ table.q-data-table th {
 
 .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 
-/* Responsive Mobile Layout */
 @media (max-width: 768px) {
   .tv-top { flex-direction: column; align-items: stretch; }
   .tv-qr-box { justify-content: center; }
